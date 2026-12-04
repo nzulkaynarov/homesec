@@ -64,6 +64,7 @@ SERVICE_NAMES = {
     "lunagpt-postgres": "база Luna",
     "lunagpt-langfuse": "Langfuse",
     "lunagpt-searxng": "поиск",
+    "luna-cad": "служба CAD-проектов",
     "ollama": "локальные модели (Ollama)",
 }
 BACKUP_NAMES = {"luna": "Luna", "homesec": "HomeSec и роутер"}
