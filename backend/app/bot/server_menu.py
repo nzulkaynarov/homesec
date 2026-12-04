@@ -10,7 +10,7 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .. import db as dbmod
-from ..services import hosts
+from ..services import cad_priority, hosts
 from . import charts_menu, common, reports, rich, texts
 
 log = logging.getLogger("homesec.bot.server")
@@ -18,6 +18,20 @@ log = logging.getLogger("homesec.bot.server")
 INTERVAL_SECONDS = 60
 SCREEN = "srv"  # back to «🖥 Сервер»; owner only (see access.OWNER_CALLBACKS)
 SPEND = "srvm"  # the AI spend: the owner pays for it, so it is his alone
+PRIORITY = "srvp"  # who goes first on a loaded PC; "srvp:cad" and "srvp:others" choose
+PRIORITY_TITLE = "⚡ Приоритет ПК"
+PRIORITY_CHOICES = {
+    cad_priority.CAD: "CAD-проекты Luna",
+    cad_priority.OTHERS: "Остальные задачи",
+}
+PRIORITY_NOTES = {
+    cad_priority.CAD: "Проект в Luna строится сразу, даже если ПК занят другими задачами.",
+    cad_priority.OTHERS: (
+        "Проект в Luna ждёт, пока на ПК освободится память и спадёт нагрузка, "
+        "но не дольше 15 минут."
+    ),
+}
+PRIORITY_DELAY = "Выбор доходит до ПК примерно за полминуты."
 SERVER_OWNER_ONLY = "Состояние серверов видит только владелец."
 SPEND_OWNER_ONLY = "Расходы на ИИ видит только владелец."
 
@@ -47,8 +61,44 @@ def server_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [charts_menu.button(charts_menu.SERVER)],
             [InlineKeyboardButton(text="🤖 Расходы на ИИ", callback_data=SPEND)],
+            [InlineKeyboardButton(text=PRIORITY_TITLE, callback_data=PRIORITY)],
         ]
     )
+
+
+def priority_html(mode: str) -> str:
+    return (
+        rich.heading(PRIORITY_TITLE)
+        + rich.paragraph(f"Сейчас первыми идут: {PRIORITY_CHOICES[mode]}.")
+        + rich.paragraph(PRIORITY_NOTES[mode])
+        + rich.paragraph(PRIORITY_DELAY)
+    )
+
+
+def priority_keyboard(mode: str) -> InlineKeyboardMarkup:
+    """Both choices, the current one ticked, and the way back."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_choice_button(choice, title, mode)] for choice, title in PRIORITY_CHOICES.items()
+        ]
+        + [[InlineKeyboardButton(text="← Сервер", callback_data=SCREEN)]]
+    )
+
+
+def _choice_button(choice: str, title: str, mode: str) -> InlineKeyboardButton:
+    tick = "✅ " if choice == mode else ""
+    return InlineKeyboardButton(text=tick + title, callback_data=f"{PRIORITY}:{choice}")
+
+
+def _priority_sync(choice: str | None) -> str:
+    """Store the choice if there is a valid one; return what is in force."""
+    s = dbmod.session()
+    try:
+        if choice in cad_priority.MODES:
+            return cad_priority.choose(s, choice)
+        return cad_priority.get(s)
+    finally:
+        s.close()
 
 
 def spend_keyboard() -> InlineKeyboardMarkup:
@@ -91,6 +141,15 @@ async def cb_spend(cb: CallbackQuery) -> None:
     await cb.answer()
     if isinstance(cb.message, Message):
         await rich.edit(cb.message, await reports.spend_screen(), spend_keyboard())
+
+
+async def cb_priority(cb: CallbackQuery) -> None:
+    """The screen itself ("srvp") or a choice on it ("srvp:cad"); it shows what is in force."""
+    await cb.answer()
+    choice = (cb.data or "").partition(":")[2] or None
+    mode = await asyncio.to_thread(_priority_sync, choice)
+    if isinstance(cb.message, Message):
+        await rich.edit(cb.message, priority_html(mode), priority_keyboard(mode))
 
 
 def _sample_and_judge() -> list[hosts.Change]:
@@ -140,3 +199,4 @@ def register(router: Router) -> None:
     router.message.register(cmd_usage, Command("usage"))
     router.callback_query.register(cb_server, F.data == SCREEN)
     router.callback_query.register(cb_spend, F.data == SPEND)
+    router.callback_query.register(cb_priority, F.data.startswith(PRIORITY))

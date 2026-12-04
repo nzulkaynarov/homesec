@@ -21,7 +21,7 @@ from app.models import (
     Rule,
     kv_set,
 )
-from app.services import enforcement, house_rules
+from app.services import cad_priority, enforcement, house_rules
 
 AUTH = {"Authorization": "Bearer test-token"}
 
@@ -126,6 +126,14 @@ def test_wrong_quiz_spends_the_attempt(db, client, kid):
     )
     assert lost.json() == {"awarded_minutes": 0}
     assert client.get("/api/luna/v1/people/Миша/quiz", headers=AUTH).json() == {"available": False}
+
+
+def test_heartbeat_answer_carries_the_owners_cad_priority(db, client):
+    first = client.post("/api/luna/v1/heartbeat", json={}, headers=AUTH)
+    assert first.json() == {"status": "ok", "cad_priority": "others"}
+    cad_priority.choose(db, "cad")
+    second = client.post("/api/luna/v1/heartbeat", json={}, headers=AUTH)
+    assert second.json()["cad_priority"] == "cad"
 
 
 def test_heartbeat_stores_members(db, client):

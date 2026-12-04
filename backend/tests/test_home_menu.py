@@ -12,7 +12,8 @@ from aiogram.types import CallbackQuery, Message
 from app.bot import access, charts_menu, handlers, home_menu, server_menu
 from app.bot.rich import to_plain
 from app.db import Base, engine, session
-from app.models import Device, EventLog, KVState, Pause, Person
+from app.models import Device, EventLog, KVState, Pause, Person, kv_set
+from app.services import cad_priority
 
 
 @pytest.fixture
@@ -90,7 +91,11 @@ def test_server_screen_offers_the_ai_spend_and_the_way_back(db, monkeypatch):
     message = _message("owner", monkeypatch)
     asyncio.run(server_menu.btn_server(message))
     _, buttons = _sent(message)
-    assert buttons == {charts_menu.SERVER: "📈 За сутки", server_menu.SPEND: "🤖 Расходы на ИИ"}
+    assert buttons == {
+        charts_menu.SERVER: "📈 За сутки",
+        server_menu.SPEND: "🤖 Расходы на ИИ",
+        server_menu.PRIORITY: "⚡ Приоритет ПК",
+    }
 
     text, buttons = _run(server_menu.cb_spend, server_menu.SPEND)
     assert "🤖 Расходы на ИИ сегодня" in text and "Токен" not in text
@@ -131,3 +136,44 @@ def test_new_screens_sit_behind_the_access_middleware():
     assert {server_menu.cb_server, server_menu.cb_spend} <= callbacks
     names = [h.callback.__name__ for h in handlers.router.message.handlers]
     assert names.index("btn_who") < names.index("free_text")
+
+
+def test_owner_chooses_who_goes_first_on_a_loaded_pc(db):
+    text, buttons = _run(server_menu.cb_priority, server_menu.PRIORITY)
+    assert "Сейчас первыми идут: Остальные задачи." in text and "не дольше 15 минут" in text
+    assert buttons == {
+        "srvp:cad": "CAD-проекты Luna",
+        "srvp:others": "✅ Остальные задачи",
+        server_menu.SCREEN: "← Сервер",
+    }
+
+    text, buttons = _run(server_menu.cb_priority, "srvp:cad")
+    assert "Сейчас первыми идут: CAD-проекты Luna." in text and "строится сразу" in text
+    assert "примерно за полминуты" in text
+    assert buttons["srvp:cad"] == "✅ CAD-проекты Luna"
+    assert buttons["srvp:others"] == "Остальные задачи"
+    db.expire_all()
+    assert cad_priority.get(db) == "cad"
+
+    # a button from an older screen with a choice that no longer exists changes nothing
+    text, _ = _run(server_menu.cb_priority, "srvp:turbo")
+    assert "CAD-проекты Luna." in text
+    db.expire_all()
+    assert cad_priority.get(db) == "cad"
+
+    _run(server_menu.cb_priority, "srvp:others")
+    db.expire_all()
+    assert cad_priority.get(db) == "others"
+
+
+def test_only_the_owner_may_change_the_priority():
+    assert access.check_callback("owner", "srvp:cad").allowed
+    assert not access.check_callback("admin", "srvp:cad").allowed
+    assert not access.check_callback("admin", "srvp").allowed
+
+
+def test_a_broken_stored_priority_reads_as_the_default(db):
+    kv_set(db, cad_priority.KEY, "nonsense")
+    assert cad_priority.get(db) == "others"
+    with pytest.raises(ValueError):
+        cad_priority.choose(db, "nonsense")

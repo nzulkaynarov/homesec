@@ -16,7 +16,7 @@ from ..ai import tools
 from ..config import settings
 from ..db import get_db
 from ..models import BonusRequest, Device, Person, kv_set
-from ..services import bonus, family, hosts, house_rules
+from ..services import bonus, cad_priority, family, hosts, house_rules
 
 router = APIRouter(prefix="/api/luna/v1", tags=["luna"])
 
@@ -76,10 +76,11 @@ def health() -> dict[str, str]:
 
 @router.post("/heartbeat", dependencies=[Depends(require_token)])
 def heartbeat(body: Heartbeat, db: Session = Depends(get_db)) -> dict[str, str]:
-    """Luna proves it is alive and shares who must be told if it stops."""
+    """Luna proves it is alive and shares who must be told if it stops. The answer carries what the
+    owner chose in «🖥 Сервер» for the PC, which Luna applies there."""
     kv_set(db, HEARTBEAT_KEY, datetime.now().isoformat())
     kv_set(db, MEMBERS_KEY, json.dumps(body.member_chat_ids))
-    return {"status": "ok"}
+    return {"status": "ok", "cad_priority": cad_priority.get(db)}
 
 
 class HostBoot(BaseModel):
