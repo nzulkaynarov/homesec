@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from ..models import HostSample, KVState, kv_get, kv_set
 
 PC, PI = "pc", "pi"
+SPEAKER = "speaker"  # the phone that is Luna's speaker; Luna reports it in her heartbeat
 KEEP = timedelta(days=7)
 SILENT_AFTER = timedelta(minutes=3)
 RECENT = 10  # samples read to judge a run of bad ones
@@ -44,6 +45,10 @@ BACKUP_OLD_H = 36
 TAILSCALE_WARN_DAYS = 14
 PI_HOT_C = 75
 PI_MEMORY_LOW_MB = 80
+# The speaker is a phone on a charger all day. Charging a lithium battery above 45 °C wears it
+# fast and swells it; the owner is told before that, and when the charger has fallen out.
+SPEAKER_BATTERY_HOT_C = 42
+SPEAKER_BATTERY_LOW_PCT = 30
 RUNS = {
     "pc:cpu": 5,
     "pc:nvme": 3,
@@ -56,6 +61,9 @@ RUNS = {
     "pi:power": 1,
     "pi:disk": 2,
     "pi:memory": 5,
+    "speaker:offline": 10,
+    "speaker:battery": 3,
+    "speaker:power": 2,
 }
 
 SERVICE_NAMES = {
@@ -183,6 +191,8 @@ def comma(value: float, digits: int = 1) -> str:
 def problems(host: str, data: dict[str, Any]) -> dict[str, str]:
     """Problem key -> the message that announces it. Missing readings are not problems."""
     found: dict[str, str] = {}
+    if host == SPEAKER:
+        return _speaker_problems(data)
     if host == PC:
         cpu = _num(data.get("cpu_max_c"))
         if cpu is not None and cpu >= CPU_HOT_C:
@@ -236,6 +246,27 @@ def problems(host: str, data: dict[str, Any]) -> dict[str, str]:
     return found
 
 
+def _speaker_problems(data: dict[str, Any]) -> dict[str, str]:
+    if not data.get("online"):
+        return {
+            "speaker:offline": "🔇 Колонка Луны не на связи уже 10 минут. Проверьте телефон: "
+            "включён ли он, на зарядке ли, есть ли Wi-Fi."
+        }
+    found: dict[str, str] = {}
+    hot = _num(data.get("battery_c"))
+    if hot is not None and hot >= SPEAKER_BATTERY_HOT_C:
+        found["speaker:battery"] = (
+            f"🔥 Батарея колонки Луны нагрелась до {hot:.0f} °C. Снимите телефон с зарядки и дайте "
+            "остыть: горячая батарея на зарядке быстро портится."
+        )
+    level = _num(data.get("battery_pct"))
+    if data.get("plugged") is False and level is not None and level <= SPEAKER_BATTERY_LOW_PCT:
+        found["speaker:power"] = (
+            f"🔌 Колонка Луны работает от батареи, осталось {level:.0f}%. Проверьте зарядку."
+        )
+    return found
+
+
 def _runs_needed(key: str) -> int:
     parts = key.split(":")
     return RUNS.get(f"{parts[0]}:{parts[1]}", 3)
@@ -269,6 +300,12 @@ def _judge(host: str, recent: list[dict[str, Any]], alerted: set[str]) -> list[C
 
 def _cleared(key: str) -> str:
     parts = key.split(":", 2)
+    if parts[0] == SPEAKER:
+        return {
+            "offline": "колонка Луны на связи",
+            "battery": "батарея колонки Луны остыла",
+            "power": "колонка Луны на зарядке",
+        }.get(parts[1], key)
     where = "ПК" if parts[0] == PC else "Raspberry Pi"
     kind = parts[1]
     rest = parts[2] if len(parts) > 2 else ""
@@ -515,6 +552,10 @@ def changes(db: Session, now: datetime | None = None) -> list[Change]:
     pi_recent = samples(db, PI, limit=RECENT)
     if pi_recent and now - pi_recent[-1][0] <= SILENT_AFTER:
         out += _judge(PI, [d for _, d in pi_recent], alerted)
+    # No fresh sample means Luna herself is down, which the PC's alerts already tell.
+    speaker_recent = samples(db, SPEAKER, limit=RECENT)
+    if speaker_recent and now - speaker_recent[-1][0] <= SILENT_AFTER:
+        out += _judge(SPEAKER, [d for _, d in speaker_recent], alerted)
     return out
 
 
@@ -636,10 +677,35 @@ def _pi_block(db: Session, now: datetime) -> tuple[str, list[Row]]:
     return title, rows
 
 
+def _speaker_block(db: Session, now: datetime) -> tuple[str, list[Row]] | None:
+    """Luna's speaker, once it has ever reported: a house without one sees no block."""
+    last = latest(db, SPEAKER)
+    if last is None:
+        return None
+    received, data = last
+    if now - received > SILENT_AFTER:
+        return f"🔊 Колонка Луны — нет данных с {_when(received, now)}", []
+    if not data.get("online"):
+        return "🔊 Колонка Луны — 🔴 не на связи", []
+    rows: list[Row] = []
+    if (level := _num(data.get("battery_pct"))) is not None:
+        plugged = data.get("plugged")
+        power = "" if plugged is None else ", на зарядке" if plugged else ", от батареи"
+        rows.append(("Батарея", f"{level:.0f}%{power}"))
+    if (hot := _num(data.get("battery_c"))) is not None:
+        day = [d for _, d in samples(db, SPEAKER, since=now - timedelta(days=1))]
+        peak = _peak(day, "battery_c")
+        value = f"{hot:.0f} °C" + (f" (за сутки макс. {peak:.0f})" if peak is not None else "")
+        rows.append(("Температура батареи", value))
+    return "🔊 Колонка Луны — на связи", rows
+
+
 def status_blocks(db: Session, now: datetime | None = None) -> list[tuple[str, list[Row]]]:
-    """Both machines as (title, rows): the bot draws them as tables, tests read them as text."""
+    """The machines as (title, rows): the bot draws them as tables, tests read them as text."""
     now = now or datetime.now()
-    return [_pc_block(db, now), _pi_block(db, now)]
+    blocks = [_pc_block(db, now), _pi_block(db, now)]
+    speaker = _speaker_block(db, now)
+    return [*blocks, speaker] if speaker else blocks
 
 
 def status_text(db: Session, now: datetime | None = None) -> str:

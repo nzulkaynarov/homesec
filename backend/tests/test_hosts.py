@@ -264,6 +264,68 @@ def test_status_of_a_silent_pc(db):
     assert "🔴 молчит с 11:40 (20 мин)" in hosts.status_text(db, NOW)
 
 
+def _speaker(db, minutes_ago, **data):
+    sample = {"online": True, "battery_pct": 92, "battery_c": 27, "plugged": True, **data}
+    hosts.record(db, hosts.SPEAKER, sample, NOW - timedelta(minutes=minutes_ago))
+
+
+def test_lunas_heartbeat_carries_her_speaker(db):
+    client = TestClient(app)
+    speaker = {"online": True, "battery_pct": 92, "battery_c": 26.7, "plugged": True}
+    body = {"member_chat_ids": [1], "speaker": speaker}
+    assert client.post("/api/luna/v1/heartbeat", json=body, headers=AUTH).status_code == 200
+    _, data = hosts.latest(db, hosts.SPEAKER)
+    assert data == speaker
+    # a Luna without a speaker reports none, and the screen has no block for it
+    for model in (HostSample,):
+        db.query(model).delete()
+    db.commit()
+    assert client.post("/api/luna/v1/heartbeat", json={}, headers=AUTH).status_code == 200
+    assert hosts.latest(db, hosts.SPEAKER) is None
+    assert "Колонка" not in hosts.status_text(db, NOW)
+
+
+def test_a_speaker_off_the_line_is_told_after_ten_minutes_and_once(db):
+    for minute in range(9, 0, -1):
+        _speaker(db, minute, online=False)
+    assert _apply(db) == []  # a restart of Luna or of the phone is not news
+    _speaker(db, 0, online=False)
+    told = _apply(db)
+    assert len(told) == 1 and "не на связи уже 10 минут" in told[0]
+    assert _apply(db) == []
+    assert "Колонка Луны — 🔴 не на связи" in hosts.status_text(db, NOW)
+    _speaker(db, 0)
+    _speaker(db, 0)
+    assert _apply(db) == ["✅ Снова в норме: колонка Луны на связи."]
+
+
+def test_a_hot_battery_and_a_fallen_charger_are_told(db):
+    for minute in range(2, -1, -1):
+        _speaker(db, minute, battery_c=43.4)
+    told = _apply(db)
+    assert len(told) == 1 and "нагрелась до 43 °C" in told[0]
+    for minute in (-1, -2):  # the next two minutes
+        _speaker(db, minute, plugged=False, battery_pct=28)
+    told = _apply(db, NOW + timedelta(minutes=2))
+    assert "✅ Снова в норме: батарея колонки Луны остыла." in told
+    assert any("от батареи, осталось 28%" in text for text in told)
+    # on the battery but far from empty is not a problem, nor is a reading that is missing
+    on_battery = {"online": True, "plugged": False, "battery_pct": 80}
+    assert hosts.problems(hosts.SPEAKER, on_battery) == {}
+    assert hosts.problems(hosts.SPEAKER, {"online": True}) == {}
+
+
+def test_status_shows_the_speaker_once_it_has_reported(db):
+    _speaker(db, 30, battery_c=31)
+    _speaker(db, 0)
+    text = hosts.status_text(db, NOW)
+    assert "🔊 Колонка Луны — на связи" in text
+    assert "Батарея: 92%, на зарядке" in text
+    assert "Температура батареи: 27 °C (за сутки макс. 31)" in text
+    late = hosts.status_text(db, NOW + timedelta(minutes=30))
+    assert "🔊 Колонка Луны — нет данных с 12:00" in late
+
+
 def test_only_the_owner_gets_the_button():
     def labels(role):
         return {b.text for row in common.keyboard_for_role(role).keyboard for b in row}
