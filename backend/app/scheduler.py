@@ -20,7 +20,7 @@ from .models import (
     kv_get,
     kv_set,
 )
-from .services import quota
+from .services import ha_mqtt, quota
 from .services.enforcement import enforcement_status, reconcile
 
 log = logging.getLogger("homesec.scheduler")
@@ -113,6 +113,17 @@ def _heartbeat() -> None:
         log.warning("heartbeat ping failed: %s", type(exc).__name__)
 
 
+def _ha_tick() -> None:
+    """Home Assistant shows what the Pi decided; a broker that is down only costs this minute."""
+    session = db.session()
+    try:
+        ha_mqtt.bridge.tick(session)
+    except Exception:
+        log.exception("home assistant publish failed")
+    finally:
+        session.close()
+
+
 def start() -> None:
     scheduler.add_job(_tick, "interval", minutes=1, id="reconcile", coalesce=True, max_instances=1)
     scheduler.add_job(_asap_tick, "interval", seconds=3, id="reconcile_asap",
@@ -123,6 +134,9 @@ def start() -> None:
     if settings.healthcheck_url:
         scheduler.add_job(_heartbeat, "interval", minutes=HEARTBEAT_MINUTES, id="heartbeat",
                           coalesce=True, max_instances=1)
+    if settings.mqtt_host:
+        scheduler.add_job(_ha_tick, "interval", minutes=1, id="home_assistant",
+                          coalesce=True, max_instances=1)
     scheduler.start()
     _tick()  # применить состояние сразу при старте
 
@@ -130,3 +144,4 @@ def start() -> None:
 def stop() -> None:
     if scheduler.running:
         scheduler.shutdown(wait=False)
+    ha_mqtt.bridge.stop()

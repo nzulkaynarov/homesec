@@ -47,6 +47,12 @@ class Settings(BaseSettings):
 
     # Luna AI Assistant on the GPU host: API token and its bot token for outage notices
     luna_api_token: str = ""
+    # Home Assistant: a read-only picture of the family's internet over MQTT;
+    # an empty host keeps it off.
+    mqtt_host: str = ""
+    mqtt_port: int = 1883
+    mqtt_user: str = ""
+    mqtt_password: str = ""
     luna_telegram_bot_token: str = ""
 
     # Telegram-бот (отдельный процесс homesec-bot); пустой токен = бот выключен
