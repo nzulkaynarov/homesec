@@ -1,13 +1,13 @@
 """The read-only picture of the family's internet that Home Assistant gets over MQTT."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
 from app.db import Base, engine, session
-from app.models import Device, KVState, Pause, Person, Rule
-from app.services import ha_mqtt, house_rules, quota
+from app.models import Device, HostSample, KVState, Pause, Person, Rule
+from app.services import ha_mqtt, hosts, house_rules, quota
 
 NOW = datetime(2026, 12, 21, 18, 0)
 
@@ -16,7 +16,7 @@ NOW = datetime(2026, 12, 21, 18, 0)
 def db():
     Base.metadata.create_all(engine)
     s = session()
-    for model in (KVState, Pause, Rule, Device, Person):
+    for model in (HostSample, KVState, Pause, Rule, Device, Person):
         s.query(model).delete()
     s.commit()
     yield s
@@ -57,6 +57,7 @@ def test_minutes_left_and_a_used_up_limit_are_said_plainly(db, kid, monkeypatch)
     limits(monkeypatch, used=90)
     state = ha_mqtt.kid_state(db, kid, NOW)
     assert state["state"] == "Работает, осталось 30 мин" and state["minutes_left"] == 30
+    assert state["minutes_limit"] == 120
     limits(monkeypatch, used=130)
     state = ha_mqtt.kid_state(db, kid, NOW)
     assert state["state"] == "Лимит исчерпан" and state["limits_used_up"] == ["Интернет целиком"]
@@ -87,14 +88,16 @@ def test_only_children_get_a_sensor_and_unowned_devices_are_counted(db, kid):
     db.add(Device(name="Новый", mac="AA:BB:CC:DD:EE:99", ip="192.168.88.70"))
     db.commit()
     sensors = ha_mqtt.snapshot(db, NOW)
-    assert set(sensors) == {f"person_{kid.id}_internet", "unowned_devices"}
+    people = {key for key in sensors if key.startswith("person_")}
+    assert people == {f"person_{kid.id}_internet"}
+    assert {"unowned_devices", "devices_online", "attention", "pc_cpu_load"} <= set(sensors)
     assert sensors[f"person_{kid.id}_internet"]["name"] == "Интернет: Аня"
     assert sensors["unowned_devices"]["state"] == "1"
 
 
 def test_publish_sends_discovery_state_and_attributes_and_takes_back_the_gone(db, kid):
     sent = Recorder()
-    assert ha_mqtt.publish(db, sent, NOW) == 2
+    assert ha_mqtt.publish(db, sent, NOW) == len(ha_mqtt.snapshot(db, NOW))
     object_id = f"person_{kid.id}_internet"
     config = json.loads(sent.sent[f"homeassistant/sensor/homesec/{object_id}/config"])
     assert config["unique_id"] == f"homesec_{object_id}"
@@ -121,3 +124,69 @@ def test_the_bridge_skips_a_minute_while_the_broker_is_away(db, kid):
     bridge = ha_mqtt.Bridge()
     bridge._client = Offline()
     bridge.tick(db)
+
+
+PC_SAMPLE = {
+    "cpu_busy_pct": 2.0,
+    "cpu_max_c": 40.0,
+    "mem_avail_mb": 19988,
+    "swap_used_mb": 8191,
+    "top_process": "python 5.8%",
+    "disks": {"/": 66.3, "/data": 46.1},
+    "services_down": [],
+    "backup_age_h": {"luna": 17.6, "homesec": 17.8},
+    "oom_kills": 40,
+    "oom_last": "node 0.6 GB",
+    "boot": {"started": "2026-12-09T00:09:47"},
+}
+
+
+def test_server_and_pi_readings_become_sensors_with_units(db):
+    hosts.record(db, hosts.PC, PC_SAMPLE, NOW - timedelta(minutes=1))
+    hosts.record(db, hosts.PI, {"cpu_c": 61.2, "mem_avail_mb": 302, "disks": {"/": 37.2}}, NOW)
+    sensors = ha_mqtt.health(db, NOW)
+    assert sensors["pc_cpu_load"]["state"] == "2.0"
+    assert sensors["pc_memory_free"]["state"] == "19.5"
+    assert sensors["pc_memory_free"]["unit_of_measurement"] == "GB"
+    assert sensors["pc_disk_root_free"]["state"] == "66.0"
+    assert sensors["pc_backup_age"]["state"] == "17.8"
+    assert sensors["pc_services_down"]["state"] == "0"
+    assert sensors["pc_memory_kills"]["attributes"]["since"] == "2026-12-09T00:09:47"
+    assert sensors["pi_cpu_temp"]["state"] == "61.2"
+    assert sensors["pi_memory_free"]["state"] == "302.0"
+    config = ha_mqtt._config("pc_cpu_temp", sensors["pc_cpu_temp"])
+    assert config["unit_of_measurement"] == "°C" and config["device_class"] == "temperature"
+
+
+def test_a_silent_server_shows_unknown_readings_not_old_ones(db):
+    hosts.record(db, hosts.PC, PC_SAMPLE, NOW - timedelta(minutes=30))
+    sensors = ha_mqtt.health(db, NOW)
+    assert sensors["pc_cpu_load"]["state"] == "None"
+    assert sensors["pc_services_down"]["state"] == "None"
+    assert sensors["pi_cpu_temp"]["state"] == "None"
+    items = ha_mqtt.attention(db, NOW)["attributes"]["items"]
+    assert items == [{"key": "pc:silent", "text": "Сервер Луны молчит с 17:30."}]
+
+
+def test_attention_lists_only_what_the_owner_was_warned_about_and_still_holds(db):
+    hosts.record(db, hosts.PC, {**PC_SAMPLE, "services_down": ["litellm"]}, NOW)
+    assert ha_mqtt.attention(db, NOW)["state"] == "0"
+    db.add(KVState(key=hosts.ALERT_KEY + "pc:service:litellm", value="1"))
+    db.add(KVState(key=hosts.ALERT_KEY + "pc:cpu", value="1"))  # cleared since, not shown
+    db.commit()
+    found = ha_mqtt.attention(db, NOW)
+    assert found["state"] == "1"
+    (item,) = found["attributes"]["items"]
+    assert item["key"] == "pc:service:litellm"
+    assert item["text"].startswith("На ПК не работает")
+
+
+def test_devices_online_are_counted_by_what_homesec_sees(db, kid):
+    tv = Device(name="Телевизор", mac="AA:BB:CC:DD:EE:22", ip="192.168.88.61", kind="shared")
+    tv.last_seen = NOW - timedelta(days=1)
+    db.add(tv)
+    db.query(Device).filter(Device.kind == "personal").update({"last_seen": NOW})
+    db.commit()
+    sensor = ha_mqtt.network(db, NOW)
+    assert sensor["state"] == "1"
+    assert sensor["attributes"] == {"known": 2, "by_kind": {"personal": 1, "shared": 1}}

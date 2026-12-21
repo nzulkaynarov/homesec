@@ -1,9 +1,11 @@
-"""A read-only picture of the family's internet for Home Assistant, published over MQTT.
+"""A read-only picture of the home for Home Assistant, published over MQTT.
 
 The Pi stays the only one that decides; Home Assistant only shows. Each child gets a sensor
-«Интернет: <имя>» (on, bedtime, pause, limit used up), and one more counts the devices
-nobody has claimed yet. Entities appear in Home Assistant by MQTT discovery and turn
-unavailable when this process stops (the broker publishes the last will).
+«Интернет: <имя>» (on, bedtime, pause, limit used up); the network gets counts of devices
+online and unclaimed; the Luna server (PC) and the Pi get their health readings; and one
+sensor lists what HomeSec has warned the owner about and not yet seen cleared, so the wall
+panel and the bot never disagree. Entities appear in Home Assistant by MQTT discovery and
+turn unavailable when this process stops (the broker publishes the last will).
 Off unless HS_MQTT_HOST is set."""
 
 import json
@@ -17,7 +19,7 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..models import Device, Person, kv_get, kv_set
-from . import device_owners, house_rules, quota
+from . import device_owners, hosts, house_rules, quota
 
 log = logging.getLogger("homesec.ha_mqtt")
 
@@ -41,16 +43,17 @@ def _clock(moment: datetime | None) -> str | None:
     return f"{moment:%H:%M}" if moment is not None else None
 
 
-def _internet_left(rows: list[dict[str, Any]]) -> tuple[int | None, list[str]]:
-    """Minutes of the whole-internet limit still left today, and the limits used up."""
-    left = None
+def _internet_left(rows: list[dict[str, Any]]) -> tuple[int | None, int | None, list[str]]:
+    """Minutes of the whole-internet limit still left today, the limit, and the limits used up."""
+    left = limit = None
     spent = []
     for row in rows:
         if row["used"] >= row["limit"]:
             spent.append(row["label"])
         if row["category"] == "internet":
             left = max(row["limit"] - row["used"], 0)
-    return left, spent
+            limit = row["limit"]
+    return left, limit, spent
 
 
 def kid_state(db: Session, person: Person, now: datetime | None = None) -> dict[str, Any]:
@@ -62,9 +65,14 @@ def kid_state(db: Session, person: Person, now: datetime | None = None) -> dict[
     if not devices:
         return {"state": "Нет устройств", "kind": "no_devices"}
     rows = quota.progress(db, devices[:1], now).get(devices[0].id, [])
-    left, spent = _internet_left(rows)
+    left, limit, spent = _internet_left(rows)
     found = house_rules.restriction(db, person.id, now)
-    facts: dict[str, Any] = {"minutes_left": left, "limits_used_up": spent, "devices": len(devices)}
+    facts: dict[str, Any] = {
+        "minutes_left": left,
+        "minutes_limit": limit,
+        "limits_used_up": spent,
+        "devices": len(devices),
+    }
     if found is not None and found["kind"] == "bedtime":
         return {"state": f"Отбой до {_clock(found['until'])}", "kind": "bedtime",
                 "until": _clock(found["until"]), **facts}
@@ -80,6 +88,116 @@ def kid_state(db: Session, person: Person, now: datetime | None = None) -> dict[
     if left is not None:
         return {"state": f"Работает, осталось {left} мин", "kind": "on", **facts}
     return {"state": "Работает", "kind": "on", **facts}
+
+
+def _value(value: Any, scale: float = 1, digits: int = 1) -> str:
+    """A reading as a sensor state; "None" makes Home Assistant show it as unknown."""
+    number = hosts._num(value)
+    return "None" if number is None else str(round(number * scale, digits))
+
+
+def _plain(text: str) -> str:
+    """A bot message without its leading emoji: the panel draws its own icons."""
+    head, _, rest = text.partition(" ")
+    return rest if rest and not any(ch.isalnum() for ch in head) else text
+
+
+def _reading(name: str, icon: str, state: str, unit: str, **extra: Any) -> dict[str, Any]:
+    return {"name": name, "icon": icon, "state": state, "attributes": extra.pop("attributes", {}),
+            "unit_of_measurement": unit, "state_class": "measurement", **extra}
+
+
+def health(db: Session, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """The Luna server's and the Pi's latest readings, one sensor each."""
+    now = now or datetime.now()
+    sensors: dict[str, dict[str, Any]] = {}
+    pc_at, pc = hosts.latest(db, hosts.PC) or (None, {})
+    fresh = pc_at is not None and now - pc_at <= hosts.SILENT_AFTER
+    if not fresh:
+        pc = {}
+    temp = {"device_class": "temperature", "suggested_display_precision": 0}
+    sensors["pc_cpu_load"] = _reading(
+        "Сервер: загрузка процессора", "mdi:cpu-64-bit", _value(pc.get("cpu_busy_pct"), digits=0),
+        "%", attributes={"top_process": pc.get("top_process")})
+    sensors["pc_cpu_temp"] = _reading(
+        "Сервер: температура процессора", "mdi:thermometer", _value(pc.get("cpu_max_c")), "°C",
+        **temp)
+    sensors["pc_memory_free"] = _reading(
+        "Сервер: свободная память", "mdi:memory", _value(pc.get("mem_avail_mb"), 1 / 1024), "GB",
+        device_class="data_size")
+    sensors["pc_swap_used"] = _reading(
+        "Сервер: подкачка занята", "mdi:swap-horizontal", _value(pc.get("swap_used_mb"), 1 / 1024),
+        "GB", device_class="data_size")
+    for mount, object_id in (("/", "pc_disk_root_free"), ("/data", "pc_disk_data_free")):
+        sensors[object_id] = _reading(
+            f"Сервер: свободно на диске {mount}", "mdi:harddisk",
+            _value((pc.get("disks") or {}).get(mount), digits=0), "%")
+    ages = pc.get("backup_age_h") or {}
+    known = [hosts._num(a) for a in ages.values()]
+    sensors["pc_backup_age"] = _reading(
+        "Сервер: возраст резервных копий", "mdi:backup-restore",
+        _value(max((a for a in known if a is not None), default=None)), "h",
+        attributes={hosts.BACKUP_NAMES.get(k, k): v for k, v in ages.items()})
+    down = [hosts.SERVICE_NAMES.get(n, n) for n in pc.get("services_down") or []]
+    sensors["pc_services_down"] = {
+        "name": "Сервер: службы не работают", "icon": "mdi:alert-circle-outline",
+        "state": str(len(down)) if fresh else "None", "attributes": {"services": down},
+        "state_class": "measurement"}
+    boot = pc.get("boot") or {}
+    sensors["pc_memory_kills"] = {
+        "name": "Сервер: процессы, остановленные из-за памяти", "icon": "mdi:memory",
+        "state": _value(pc.get("oom_kills"), digits=0), "state_class": "measurement",
+        "attributes": {"last": pc.get("oom_last"), "since": boot.get("started")}}
+    sensors["pc_last_report"] = {
+        "name": "Сервер: последний отчёт", "icon": "mdi:clock-check-outline",
+        "state": pc_at.astimezone().isoformat() if pc_at else "None", "attributes": {},
+        "device_class": "timestamp"}
+    pi_at, pi = hosts.latest(db, hosts.PI) or (None, {})
+    if pi_at is None or now - pi_at > hosts.SILENT_AFTER:
+        pi = {}
+    sensors["pi_cpu_temp"] = _reading(
+        "Raspberry Pi: температура", "mdi:thermometer", _value(pi.get("cpu_c")), "°C", **temp)
+    sensors["pi_memory_free"] = _reading(
+        "Raspberry Pi: свободная память", "mdi:memory", _value(pi.get("mem_avail_mb"), digits=0),
+        "MB", device_class="data_size")
+    sensors["pi_disk_free"] = _reading(
+        "Raspberry Pi: свободно на диске", "mdi:sd",
+        _value((pi.get("disks") or {}).get("/"), digits=0), "%")
+    return sensors
+
+
+def attention(db: Session, now: datetime | None = None) -> dict[str, Any]:
+    """What HomeSec has warned the owner about and not yet seen cleared, as short lines."""
+    now = now or datetime.now()
+    alerted = hosts._alerted(db)
+    items: list[dict[str, str]] = []
+    for host in (hosts.PC, hosts.PI):
+        found = hosts.latest(db, host)
+        if found is None:
+            continue
+        at, data = found
+        if host == hosts.PC and now - at > hosts.SILENT_AFTER:
+            items.append({"key": "pc:silent", "text": f"Сервер Луны молчит с {at:%H:%M}."})
+            continue
+        current = hosts.problems(host, data)
+        for key in sorted(k for k in alerted if k in current):
+            items.append({"key": key, "text": _plain(current[key])})
+    return {
+        "name": "Требует внимания", "icon": "mdi:alert-outline", "state": str(len(items)),
+        "attributes": {"items": items}, "state_class": "measurement"}
+
+
+def network(db: Session, now: datetime | None = None) -> dict[str, Any]:
+    """Devices on the network now, by kind, out of all HomeSec knows."""
+    now = now or datetime.now()
+    devices = list(db.scalars(select(Device)))
+    online = [d for d in devices if device_owners.is_online(d, now)]
+    kinds: dict[str, int] = {}
+    for device in devices:
+        kinds[device.kind or "personal"] = kinds.get(device.kind or "personal", 0) + 1
+    return {
+        "name": "Устройства в сети", "icon": "mdi:lan-connect", "state": str(len(online)),
+        "attributes": {"known": len(devices), "by_kind": kinds}, "state_class": "measurement"}
 
 
 def snapshot(db: Session, now: datetime | None = None) -> dict[str, dict[str, Any]]:
@@ -103,6 +221,9 @@ def snapshot(db: Session, now: datetime | None = None) -> dict[str, dict[str, An
         "attributes": {},
         "state_class": "measurement",
     }
+    sensors["devices_online"] = network(db, now)
+    sensors["attention"] = attention(db, now)
+    sensors.update(health(db, now))
     return sensors
 
 
@@ -117,8 +238,10 @@ def _config(object_id: str, sensor: dict[str, Any]) -> dict[str, Any]:
         "availability_topic": AVAILABILITY,
         "device": DEVICE,
     }
-    if "state_class" in sensor:
-        config["state_class"] = sensor["state_class"]
+    shown = ("state_class", "unit_of_measurement", "device_class", "suggested_display_precision")
+    for key in shown:
+        if key in sensor:
+            config[key] = sensor[key]
     return config
 
 
