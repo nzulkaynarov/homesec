@@ -33,18 +33,8 @@ def require_token(authorization: str = Header(default="")) -> None:
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
-class SpeakerHealth(BaseModel):
-    """Luna's speaker, a phone in the room, as Luna sees it this minute."""
-
-    online: bool
-    battery_pct: float | None = Field(default=None, ge=0, le=100)
-    battery_c: float | None = Field(default=None, ge=-40, le=120)
-    plugged: bool | None = None
-
-
 class Heartbeat(BaseModel):
     member_chat_ids: list[int] = Field(default_factory=list, max_length=100)
-    speaker: SpeakerHealth | None = None  # None: this Luna has no speaker
 
 
 class TimeRequest(BaseModel):
@@ -90,8 +80,6 @@ def heartbeat(body: Heartbeat, db: Session = Depends(get_db)) -> dict[str, str]:
     owner chose in «🖥 Сервер» for the PC, which Luna applies there."""
     kv_set(db, HEARTBEAT_KEY, datetime.now().isoformat())
     kv_set(db, MEMBERS_KEY, json.dumps(body.member_chat_ids))
-    if body.speaker is not None:
-        hosts.record(db, hosts.SPEAKER, body.speaker.model_dump(mode="json", exclude_none=True))
     return {"status": "ok", "cad_priority": cad_priority.get(db)}
 
 
