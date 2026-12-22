@@ -67,7 +67,7 @@ SERVICE_NAMES = {
     "luna-cad": "служба CAD-проектов",
     "ollama": "локальные модели (Ollama)",
 }
-BACKUP_NAMES = {"luna": "Luna", "homesec": "HomeSec и роутер"}
+BACKUP_NAMES = {"luna": "Luna", "homesec": "HomeSec и роутер", "ha": "Home Assistant"}
 
 
 @dataclass(frozen=True)
