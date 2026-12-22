@@ -6,6 +6,7 @@ import logging
 import re
 import socket
 from contextlib import contextmanager
+from typing import Any
 
 import librouteros
 from librouteros.query import Key
@@ -243,3 +244,55 @@ def get_online_ips(api) -> set[str]:
         if row.get("status") == "bound"
     }
     return live | (bound - dead - {None})
+
+
+_UPTIME = re.compile(r"(\d+)([wdhms])")
+_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def uptime_seconds(text: str) -> int | None:
+    """RouterOS uptime such as 1w6d8h9m8s in seconds."""
+    parts = _UPTIME.findall(text or "")
+    return sum(int(n) * _UNIT_SECONDS[u] for n, u in parts) if parts else None
+
+
+def _wan_interface(api) -> str | None:
+    """The internet port: a member of the WAN interface list, else the default route's port."""
+    for row in api.path("interface", "list", "member"):
+        if row.get("list") == "WAN":
+            return str(row.get("interface"))
+    for row in api.path("ip", "route"):
+        if row.get("dst-address") == "0.0.0.0/0" and row.get("active"):
+            return str(row.get("immediate-gw", "")).partition("%")[2] or None
+    return None
+
+
+def router_stats(api) -> dict[str, Any]:
+    """Read-only figures for Home Assistant: the router's own load and its internet port.
+    Counters are bytes since the router started; rates are bits per second right now."""
+    res: dict[str, Any] = next(iter(api.path("system", "resource")), {})
+    wan = _wan_interface(api)
+    port: dict[str, Any] = {}
+    if wan:
+        port = next((r for r in api.path("interface") if r.get("name") == wan), {})
+    rate: dict[str, Any] = {}
+    if wan:
+        rate = next(iter(api("/interface/monitor-traffic", interface=wan, once=True)), {})
+    tracking: dict[str, Any] = next(iter(api.path("ip", "firewall", "connection", "tracking")), {})
+    return {
+        "version": str(res.get("version", "")).split(" ")[0] or None,
+        "board": res.get("board-name"),
+        "uptime_s": uptime_seconds(str(res.get("uptime", ""))),
+        "cpu_load": res.get("cpu-load"),
+        "memory_free": res.get("free-memory"),
+        "memory_total": res.get("total-memory"),
+        "flash_free": res.get("free-hdd-space"),
+        "flash_total": res.get("total-hdd-space"),
+        "wan": wan,
+        "wan_up": bool(port.get("running")) if port else None,
+        "rx_bytes": port.get("rx-byte"),
+        "tx_bytes": port.get("tx-byte"),
+        "rx_bps": rate.get("rx-bits-per-second"),
+        "tx_bps": rate.get("tx-bits-per-second"),
+        "connections": tracking.get("total-entries"),
+    }

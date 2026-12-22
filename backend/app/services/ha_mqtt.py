@@ -2,7 +2,8 @@
 
 The Pi stays the only one that decides; Home Assistant only shows. Each child gets a sensor
 «Интернет: <имя>» (on, bedtime, pause, limit used up); the network gets counts of devices
-online and unclaimed; the Luna server (PC) and the Pi get their health readings; and one
+online and unclaimed; the Luna server (PC), the Pi and the router get their health readings,
+the internet port its speed and traffic; and one
 sensor lists what HomeSec has warned the owner about and not yet seen cleared, so the wall
 panel and the bot never disagree. Entities appear in Home Assistant by MQTT discovery and
 turn unavailable when this process stops (the broker publishes the last will).
@@ -11,7 +12,7 @@ Off unless HS_MQTT_HOST is set."""
 import json
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from sqlalchemy import select
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..models import Device, Person, kv_get, kv_set
-from . import device_owners, hosts, house_rules, quota
+from . import device_owners, hosts, house_rules, mikrotik, quota
 
 log = logging.getLogger("homesec.ha_mqtt")
 
@@ -200,7 +201,63 @@ def network(db: Session, now: datetime | None = None) -> dict[str, Any]:
         "attributes": {"known": len(devices), "by_kind": kinds}, "state_class": "measurement"}
 
 
-def snapshot(db: Session, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+def router(stats: dict[str, Any] | None, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """The router's load and the internet port's speed and traffic; unknown when unreachable."""
+    now = now or datetime.now()
+    s = stats or {}
+    rate = {"device_class": "data_rate", "suggested_display_precision": 1}
+    total = {"device_class": "data_size", "state_class": "total_increasing",
+             "suggested_display_precision": 2}
+    port = {"interface": s.get("wan"), "link": s.get("wan_up")}
+    sensors: dict[str, dict[str, Any]] = {}
+    sensors["router_download"] = _reading(
+        "Интернет: приём сейчас", "mdi:download", _value(s.get("rx_bps"), 1e-6), "Mbit/s", **rate)
+    sensors["router_upload"] = _reading(
+        "Интернет: отдача сейчас", "mdi:upload", _value(s.get("tx_bps"), 1e-6), "Mbit/s", **rate)
+    # Bytes since the router started; Home Assistant's statistics treat a drop as a restart, so
+    # traffic per day or month comes from them without counting here.
+    sensors["router_received"] = _reading(
+        "Интернет: принято", "mdi:download-network", _value(s.get("rx_bytes"), 1e-9, 3), "GB",
+        attributes=port, **total)
+    sensors["router_sent"] = _reading(
+        "Интернет: отправлено", "mdi:upload-network", _value(s.get("tx_bytes"), 1e-9, 3), "GB",
+        attributes=port, **total)
+    sensors["router_connections"] = _reading(
+        "Роутер: соединений", "mdi:connection", _value(s.get("connections"), digits=0), "")
+    sensors["router_connections"].pop("unit_of_measurement")
+    mb = 1 / 2**20
+    sensors["router_cpu_load"] = _reading(
+        "Роутер: загрузка процессора", "mdi:router-network",
+        _value(s.get("cpu_load"), digits=0), "%")
+    sensors["router_memory_free"] = _reading(
+        "Роутер: свободная память", "mdi:memory", _value(s.get("memory_free"), mb, 0), "MB",
+        device_class="data_size", attributes={"total_mb": _value(s.get("memory_total"), mb, 0)})
+    sensors["router_flash_free"] = _reading(
+        "Роутер: свободно во флеш-памяти", "mdi:chip", _value(s.get("flash_free"), mb, 2),
+        "MB", device_class="data_size",
+        attributes={"total_mb": _value(s.get("flash_total"), mb, 0)})
+    uptime = hosts._num(s.get("uptime_s"))
+    started = (now - timedelta(seconds=uptime)).replace(second=0, microsecond=0) if uptime else None
+    sensors["router_started"] = {
+        "name": "Роутер: включён с", "icon": "mdi:restart", "device_class": "timestamp",
+        "state": started.astimezone().isoformat() if started else "None",
+        "attributes": {"version": s.get("version"), "board": s.get("board")}}
+    return sensors
+
+
+def read_router() -> dict[str, Any] | None:
+    """One read-only API session for the figures above; None when the router does not answer."""
+    try:
+        with mikrotik.api_session() as api:
+            return mikrotik.router_stats(api)
+    except mikrotik.MikrotikError as exc:
+        log.warning("router figures unavailable: %s", exc)
+        return None
+
+
+def snapshot(
+    db: Session, now: datetime | None = None, router_stats: dict[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
     """Every sensor this module publishes: object id -> discovery config and state."""
     sensors: dict[str, dict[str, Any]] = {}
     for person in db.scalars(select(Person).where(Person.role == "kid").order_by(Person.name)):
@@ -224,6 +281,7 @@ def snapshot(db: Session, now: datetime | None = None) -> dict[str, dict[str, An
     sensors["devices_online"] = network(db, now)
     sensors["attention"] = attention(db, now)
     sensors.update(health(db, now))
+    sensors.update(router(router_stats, now))
     return sensors
 
 
@@ -245,9 +303,12 @@ def _config(object_id: str, sensor: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
-def publish(db: Session, client: Publisher, now: datetime | None = None) -> int:
+def publish(
+    db: Session, client: Publisher, now: datetime | None = None,
+    router_stats: dict[str, Any] | None = None,
+) -> int:
     """Send discovery, states and attributes; take back sensors of people who are gone."""
-    sensors = snapshot(db, now)
+    sensors = snapshot(db, now, router_stats)
     for object_id, sensor in sensors.items():
         topic = f"{DISCOVERY_PREFIX}/sensor/{BASE}/{object_id}/config"
         client.publish(topic, json.dumps(_config(object_id, sensor), ensure_ascii=False), True)
@@ -291,7 +352,7 @@ class Bridge:
             if not self._client.is_connected():
                 log.warning("mqtt broker not connected yet, skipping this minute")
                 return
-            publish(db, self)
+            publish(db, self, router_stats=read_router())
 
     def stop(self) -> None:
         with self._lock:
