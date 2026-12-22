@@ -7,7 +7,7 @@ import pytest
 
 from app.db import Base, engine, session
 from app.models import Device, HostSample, KVState, Pause, Person, Rule
-from app.services import ha_mqtt, hosts, house_rules, quota
+from app.services import ha_mqtt, hosts, house_rules, mikrotik, quota
 
 NOW = datetime(2026, 12, 21, 18, 0)
 
@@ -190,3 +190,88 @@ def test_devices_online_are_counted_by_what_homesec_sees(db, kid):
     sensor = ha_mqtt.network(db, NOW)
     assert sensor["state"] == "1"
     assert sensor["attributes"] == {"known": 2, "by_kind": {"personal": 1, "shared": 1}}
+
+
+ROUTER = {
+    "version": "7.23.2",
+    "board": "hAP ac^2",
+    "uptime_s": 2 * 86400 + 3600 + 30,
+    "cpu_load": 3,
+    "memory_free": 51400704,
+    "memory_total": 134217728,
+    "flash_free": 909312,
+    "flash_total": 16777216,
+    "wan": "ether1",
+    "wan_up": True,
+    "rx_bytes": 587553760296,
+    "tx_bytes": 55843483976,
+    "rx_bps": 10102648,
+    "tx_bps": 252376,
+    "connections": 301,
+}
+
+
+def test_router_figures_become_sensors_with_units():
+    sensors = ha_mqtt.router(ROUTER, NOW)
+    assert sensors["router_download"]["state"] == "10.1"
+    assert sensors["router_download"]["unit_of_measurement"] == "Mbit/s"
+    assert sensors["router_upload"]["state"] == "0.3"
+    assert sensors["router_received"]["state"] == "587.554"
+    assert sensors["router_received"]["state_class"] == "total_increasing"
+    assert sensors["router_received"]["attributes"] == {"interface": "ether1", "link": True}
+    assert sensors["router_connections"]["state"] == "301.0"
+    assert "unit_of_measurement" not in sensors["router_connections"]
+    assert sensors["router_cpu_load"]["state"] == "3.0"
+    assert sensors["router_memory_free"]["state"] == "49.0"
+    assert sensors["router_flash_free"]["state"] == "0.87"
+    started = datetime.fromisoformat(sensors["router_started"]["state"]).replace(tzinfo=None)
+    assert started == (NOW - timedelta(days=2, hours=1, seconds=30)).replace(second=0)
+    assert sensors["router_started"]["attributes"]["version"] == "7.23.2"
+
+
+def test_an_unreachable_router_shows_unknown_readings():
+    sensors = ha_mqtt.router(None, NOW)
+    assert {s["state"] for s in sensors.values()} == {"None"}
+
+
+def test_router_uptime_is_read_in_seconds():
+    assert mikrotik.uptime_seconds("1w6d8h9m8s") == 604800 + 6 * 86400 + 8 * 3600 + 9 * 60 + 8
+    assert mikrotik.uptime_seconds("45s") == 45
+    assert mikrotik.uptime_seconds("") is None
+
+
+class FakeApi:
+    """Answers the read-only RouterOS paths router_stats asks for."""
+
+    def __init__(self, members):
+        self.members = members
+        self.calls = []
+
+    def path(self, *parts):
+        rows = {
+            ("system", "resource"): [{"version": "7.23.2 (stable)", "uptime": "1h", "cpu-load": 1}],
+            ("interface", "list", "member"): self.members,
+            ("ip", "route"): [
+                {"dst-address": "0.0.0.0/0", "active": True, "immediate-gw": "192.168.0.1%ether1"}
+            ],
+            ("interface",): [{"name": "ether1", "running": True, "rx-byte": 10, "tx-byte": 5}],
+            ("ip", "firewall", "connection", "tracking"): [{"total-entries": 7}],
+        }
+        return iter(rows[parts])
+
+    def __call__(self, command, **kw):
+        self.calls.append((command, kw))
+        return iter([{"rx-bits-per-second": 8, "tx-bits-per-second": 2}])
+
+
+@pytest.mark.parametrize(
+    "members",
+    [[{"list": "LAN", "interface": "bridge"}, {"list": "WAN", "interface": "ether1"}], []],
+)
+def test_router_stats_find_the_internet_port_by_list_or_default_route(members):
+    api = FakeApi(members)
+    stats = mikrotik.router_stats(api)
+    assert stats["wan"] == "ether1" and stats["wan_up"] is True
+    assert (stats["rx_bytes"], stats["rx_bps"], stats["connections"]) == (10, 8, 7)
+    assert stats["version"] == "7.23.2" and stats["uptime_s"] == 3600
+    assert api.calls == [("/interface/monitor-traffic", {"interface": "ether1", "once": True})]
