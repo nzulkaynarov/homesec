@@ -28,3 +28,26 @@ jobs:
       - name: Run tests
         working-directory: backend
         run: pytest
+
+  # The Pi installs what is on "stable", so only commits of main that passed the tests reach it.
+  # Reading a branch is a plain git fetch: the Pi no longer asks the GitHub API about checks,
+  # whose hourly limit for the home address kept deploys waiting.
+  promote:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: promote
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fast-forward stable to this commit
+        run: |
+          if git rev-parse -q --verify origin/stable && git merge-base --is-ancestor HEAD origin/stable; then
+            echo "stable already contains this commit"
+            exit 0
+          fi
+          git push origin HEAD:refs/heads/stable
