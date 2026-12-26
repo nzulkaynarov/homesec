@@ -41,7 +41,7 @@ APP_DIR=$APP_DIR
 BRANCH=$BRANCH
 EOF
 install -m 0755 -o root -g root "$APP_DIR/deploy/update.sh" /usr/local/sbin/homesec-update
-install -D -m 0644 -o root -g root "$APP_DIR/deploy/ci_verdict.py" /usr/local/lib/homesec/ci_verdict.py
+install -D -m 0755 -o root -g root "$APP_DIR/deploy/promoted_commit.sh" /usr/local/lib/homesec/promoted_commit.sh
 cp "$APP_DIR/deploy/homesec-update.service" /etc/systemd/system/homesec-update.service
 cp "$APP_DIR/deploy/homesec-update.timer" /etc/systemd/system/homesec-update.timer
 
