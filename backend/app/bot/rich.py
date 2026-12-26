@@ -90,6 +90,8 @@ async def send(
                 reply_markup=reply_markup,
             )
         except TelegramBadRequest as e:
+            if "chat not found" in str(e):  # no chat with this person: plain text is refused too
+                raise
             log.warning("rich message refused, sending plain text: %s", e)
     sent = None
     parts = texts.split_message(to_plain(rich_html))

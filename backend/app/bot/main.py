@@ -21,7 +21,7 @@ from ..db import Base, engine
 from ..migrations import ensure_schema
 from ..services import family as family_svc
 from ..services import followups, night_watch, plain, time_notices, uptime
-from . import access, alerts, digest, handlers, luna_watch, notify, server_menu, texts
+from . import access, alerts, delivery, digest, handlers, luna_watch, notify, server_menu, texts
 from .health import default_monitor
 from .triage import vendor_of
 
@@ -54,8 +54,14 @@ async def _broadcast(bot: Bot, chat_ids: set[int], text: str, keyboard=None) -> 
                 await bot.send_message(chat_id, part, parse_mode="HTML")
             await bot.send_message(chat_id, parts[-1], parse_mode="HTML", reply_markup=keyboard)
             delivered += 1
-        except Exception:
-            log.exception("не удалось отправить сообщение в чат %s", chat_id)
+            await delivery.mark(chat_id, True)
+        except Exception as e:
+            if not delivery.no_chat(e):
+                log.exception("не удалось отправить сообщение в чат %s", chat_id)
+                continue
+            # The evening summary tells the owner who is not being reached.
+            log.info("chat %s has not opened this bot: message not delivered", chat_id)
+            await delivery.mark(chat_id, False)
     return delivered
 
 

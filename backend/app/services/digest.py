@@ -57,6 +57,7 @@ class Facts:
     cutoffs: list[Cutoff] = field(default_factory=list)
     changes: list[str] = field(default_factory=list)  # "09:27 Объединено: …"
     errors: list[str] = field(default_factory=list)  # first lines, for the owner
+    unreached: list[str] = field(default_factory=list)  # parents the bot cannot write to
     dns_total: int | None = None
     dns_blocked: int | None = None
 
