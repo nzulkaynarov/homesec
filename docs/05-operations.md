@@ -17,6 +17,25 @@ Wi-Fi MikroTik: **Cherkash-5G** (5ГГц, канал 36, основная), **Po
 (2.4ГГц = радио wlan1, ГОСТЕВАЯ: порт в bridge-guest, сеть 192.168.90.0/24,
 изоляция, 20 Мбит/с). Семейный 2.4ГГц — на Archer C6 (режим AP).
 
+**Камера в подъезде живёт в гостевой сети** (с 2026-12-27), чтобы дешёвое устройство
+с закрытой прошивкой не видело домашние. На роутере для этого три вещи:
+
+- порт `ether3` (на нём только камера) состоит в `bridge-guest`, а не в `bridge`;
+- закреплённый адрес `192.168.90.5` в `guest-dhcp` с комментарием `hs: IP_camera`
+  (вне пула `guest-pool`; в самой камере включён DHCP);
+- правило `hs: camera answers home devices` перед `hs: guest isolation`: камера
+  отвечает на соединения из домашней сети, но сама начать их не может.
+
+```routeros
+/ip firewall filter add chain=forward action=accept src-address=192.168.90.5 \
+    dst-address=192.168.88.0/24 connection-state=established,related \
+    comment="hs: camera answers home devices" place-before=[find comment="hs: guest isolation"]
+```
+
+HomeSec находит камеру по аренде DHCP и следит за ней как раньше. Home Assistant
+ходит к ней по новому адресу. Откат: вернуть `ether3` в `bridge`, убрать аренду и
+правило; камера получит адрес из домашней сети, его нужно заново указать в Home Assistant.
+
 ## Health-check (быстрая проверка «всё ли живо»)
 
 С любого устройства в сети:
