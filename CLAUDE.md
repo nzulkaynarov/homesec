@@ -24,8 +24,8 @@ HomeSec — работающая система контроля домашне�
 - Продуктовый аудит бота — `docs/08-bot-product-audit.md`: спринт 1 в проде
   (PR #2), спринты 2–3 ждут согласования владельца.
 - Открыто у владельца: merge iPhone-дублей кнопкой бота; решение по
-  `HS_AI_DAILY_TOKEN_BUDGET` (300k сгорают за вечер отчётов); сцепка «CD
-  деплоит только зелёный CI» (предложено, не решено); спринты 2–3 аудита бота.
+  `HS_AI_DAILY_TOKEN_BUDGET` (300k сгорают за вечер отчётов); спринты 2–3
+  аудита бота.
 - Главный вход детей — закладка `http://vremya.dom:8000/me` (AdGuard rewrite
   `vremya.dom → 192.168.88.2`). **Не предлагать captive-portal как основной
   канал**: проверено на iPhone — при переподключении к ЗНАКОМОЙ сети iOS
@@ -182,12 +182,17 @@ cd backend && uv pip install -r requirements.txt pytest ruff mypy
 
 ### CI и деплой в прод
 
-- CI: GitHub Actions на каждый push (`.github/workflows/ci.yml`): pytest + ruff + mypy.
-  **CD НЕ ждёт зелёного CI** — малинка тянет main безусловно; сцепка «деплой только
-  зелёных» — возможная доработка update.sh (владельцу предложено, не решено).
-- **CD: push в `main` = деплой в прод.** Малинка раз в минуту тянет `main`
-  (systemd `homesec-update.timer` → `deploy/update.sh`, read-only deploy key)
-  и перезапускает панель. Рискованные изменения — через ветку, в main только зелёное.
+- CI: GitHub Actions на каждый push (`.github/workflows/ci.yml`): pytest + ruff + mypy
+  (задача `test`). После зелёного `test` на `main` задача `promote` сама переносит
+  ветку `stable` на этот коммит.
+- **CD: зелёный коммит в `main` = деплой в прод (с 2026-12-26).** Малинка раз в
+  минуту читает `main` и `stable` обычным `git fetch` и ставит то, что лежит в
+  `stable` (systemd `homesec-update.timer` → `deploy/update.sh` +
+  `deploy/promoted_commit.sh`, read-only deploy key), затем перезапускает панель
+  и бот. API GitHub малинка не спрашивает. Коммит не из `main` и коммит старее
+  установленного она не ставит. `main` и `stable` защищены (обязательная проверка
+  `test`, для админов тоже): изменения идут через ветку и PR, **в `stable` руками
+  не пушить** — её двигает только CI.
   «Выкачено» определяется меткой `/var/lib/homesec/deployed_sha` (пишется ПОСЛЕ
   успешных pip и рестартов), а не совпадением HEAD: упавший деплой ретраится сам
   каждую минуту. Изменённые юниты из `deploy/*.service` тоже доезжают деплоем.
@@ -259,7 +264,7 @@ cd backend && uv pip install -r requirements.txt pytest ruff mypy
 | `backend/app/services/device_links.py` | Связи устройства без FK: чистка при удалении, перенос при объединении |
 | `backend/app/services/safetext.py` | Очистка недоверенного текста (DHCP-hostname, «причина» ребёнка) от якорей разбора |
 | `deploy/dns-selfheal.sh` | Сторож DNS на малинке (таймер homesec-dnscheck): перезапускает AdGuard, если он перестал отвечать |
-| `deploy/` | systemd-юниты + install.sh + pull-деплой update.sh + pi-hardening.sh (watchdog/журналы/zram/retention) |
+| `deploy/` | systemd-юниты + install.sh + pull-деплой update.sh (ставит ветку `stable`, выбор коммита — promoted_commit.sh) + pi-hardening.sh (watchdog/журналы/zram/retention) |
 | `docs/05-operations.md` | Снапшот прода, health-чеки, откаты — читать перед работой с живой сетью |
 | `docs/10-status-2026-07.md` | История и датированные срезы июля 2026: разбор ЧП 27.07, что применено на железе, правки 15.07, устройство киллер-фичи |
 | `docs/06-ai-multiagent-tz.md` | ТЗ ИИ-слоя: архитектура, guardrails, этапы (реализованы этапы 0–2) |
