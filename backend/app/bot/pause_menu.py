@@ -77,6 +77,8 @@ async def overview(notice: str = "") -> Card:
         status = "Сейчас пауз нет."
     if not rows:
         status += "\n\nВ HomeSec нет ни детей, ни общих устройств."
+    if data["kids"]:
+        rows.append([_button("🔢 Код для пульта", "pnl")])
     prefix = f"{notice}\n\n" if notice else ""
     text = f"{prefix}⏸ Кого отключить от интернета?\n\n{status}"
     return text, InlineKeyboardMarkup(inline_keyboard=rows)

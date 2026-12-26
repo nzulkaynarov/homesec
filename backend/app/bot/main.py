@@ -20,7 +20,7 @@ from ..config import settings
 from ..db import Base, engine
 from ..migrations import ensure_schema
 from ..services import family as family_svc
-from ..services import followups, night_watch, plain, time_notices, uptime
+from ..services import followups, night_watch, panel, plain, time_notices, uptime
 from . import access, alerts, delivery, digest, handlers, luna_watch, notify, server_menu, texts
 from .health import default_monitor
 from .triage import vendor_of
@@ -311,6 +311,39 @@ async def uptime_loop(bot: Bot, chat_ids: set[int]) -> None:
         await asyncio.sleep(UPTIME_INTERVAL)
 
 
+PANEL_INTERVAL = 5
+
+
+def _panel_untold() -> list[tuple[int, str]]:
+    s = dbmod.session()
+    try:
+        return panel.untold(s)
+    finally:
+        s.close()
+
+
+def _panel_told(event_id: int) -> None:
+    s = dbmod.session()
+    try:
+        panel.mark_told(s, event_id)
+    finally:
+        s.close()
+
+
+async def panel_loop(bot: Bot, chat_ids: set[int]) -> None:
+    """What was done from the wall panel, and a panel closed after wrong codes: the parents hear
+    of each. Marked as told only once delivered, so an outage of Telegram does not swallow it."""
+    while True:
+        try:
+            for event_id, text in await asyncio.to_thread(_panel_untold):
+                if not await _broadcast(bot, chat_ids, text):
+                    break
+                await asyncio.to_thread(_panel_told, event_id)
+        except Exception:
+            log.exception("panel_loop")
+        await asyncio.sleep(PANEL_INTERVAL)
+
+
 async def digest_loop(bot: Bot, chat_ids: set[int]) -> None:
     while True:
         now = datetime.now()
@@ -403,6 +436,7 @@ async def main() -> None:
         asyncio.create_task(digest_loop(bot, allowed)),
         asyncio.create_task(followup_loop(bot, allowed)),
         asyncio.create_task(uptime_loop(bot, allowed)),
+        asyncio.create_task(panel_loop(bot, allowed)),
         asyncio.create_task(night_watch_loop(bot, allowed)),
         asyncio.create_task(luna_watch.watch_loop()),
         asyncio.create_task(server_menu.watch_loop(bot, allowed)),
