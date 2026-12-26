@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pull-деплой: тянет main из GitHub и, если появились изменения, обновляет
-# зависимости и перезапускает панель. Запускается системным таймером раз в
+# Pull-деплой: тянет из GitHub ветку stable (то, что прошло тесты в main) и, если появились
+# изменения, обновляет зависимости и перезапускает панель. Запускается системным таймером раз в
 # минуту (см. homesec-update.timer). Конфиг — в /etc/default/homesec-deploy.
 #
 # Ключевое свойство: «выкачено» = дошли до конца, а не «HEAD совпал с origin».
@@ -19,15 +19,15 @@ STATE_DIR=/var/lib/homesec
 DEPLOYED_FILE="$STATE_DIR/deployed_sha"
 
 REJECTED_FILE="$STATE_DIR/rejected_sha"
-# "<sha> <epoch>" of the last CI question about a commit still waiting to be deployed.
-# GitHub gives 60 unauthenticated calls an hour to the home address, shared by every device
-# in the house; asking every minute used them all, and one more call froze deploys for an hour.
-CI_CHECKED_FILE="$STATE_DIR/ci_checked"
-CI_CHECK_EVERY=120
+FOREIGN_FILE="$STATE_DIR/foreign_sha"
 SELF=/usr/local/sbin/homesec-update
-CI_VERDICT_TARGET=/usr/local/lib/homesec/ci_verdict.py
-CI_VERDICT=$CI_VERDICT_TARGET
-[ -f "$CI_VERDICT" ] || CI_VERDICT="$APP_DIR/deploy/ci_verdict.py"   # first run after the switch
+# CI moves this branch to each commit of $BRANCH that passed its tests. The Pi used to ask the
+# GitHub API about a commit's checks instead: 60 unauthenticated calls an hour for the home
+# address, shared by every device in the house, and a deploy waited whenever they ran out.
+PROMOTED=stable
+PICK_TARGET=/usr/local/lib/homesec/promoted_commit.sh
+PICK=$PICK_TARGET
+[ -f "$PICK" ] || PICK="$APP_DIR/deploy/promoted_commit.sh"   # first run after the switch
 # Keys a commit may set in .env. Owner ids, keys and addresses are the Pi owner's alone.
 CONF_ALLOWED='^HS_AI_MODEL[A-Z_]*$|^HS_AI_KID_DAILY_USD$|^HS_AI_DAILY_TOKEN_BUDGET$|^HS_AI_MAX_VOICE_SECONDS$'
 
@@ -95,9 +95,30 @@ sync_units() {
   fi
 }
 
-run git -C "$APP_DIR" fetch --quiet origin "$BRANCH"
-remote_sha=$(run git -C "$APP_DIR" rev-parse "origin/$BRANCH")
 deployed_sha=$(cat "$DEPLOYED_FILE" 2>/dev/null || true)
+
+# Гейт на зелёный CI: ставим только то, что CI сам перенёс в ветку stable. Коммит,
+# который не входит в $BRANCH, туда положил не CI; коммит старее установленного
+# означает, что ветку отмотали назад. В обоих случаях остаёмся на своей версии.
+if [ "${CHECK_CI:-1}" = "1" ]; then
+  status=0
+  remote_sha=$(run bash "$PICK" "$APP_DIR" "$BRANCH" "$PROMOTED" "$deployed_sha") || status=$?
+  case "$status" in
+    0) ;;
+    3)
+      if [ "$(cat "$FOREIGN_FILE" 2>/dev/null || true)" != "$remote_sha" ]; then
+        echo "$(date -Is) homesec update: $remote_sha в $PROMOTED не входит в $BRANCH, не ставим" >&2
+        mkdir -p "$STATE_DIR" && echo "$remote_sha" > "$FOREIGN_FILE"
+        notify "⚠️ HomeSec: в ветке обновлений появилась версия не из основной ветки. На Pi осталась прежняя."
+      fi
+      exit 0 ;;
+    4) exit 0 ;;
+    *) exit "$status" ;;
+  esac
+else
+  run git -C "$APP_DIR" fetch --quiet origin "$BRANCH"
+  remote_sha=$(run git -C "$APP_DIR" rev-parse "origin/$BRANCH")
+fi
 
 if [ "$deployed_sha" = "$remote_sha" ]; then
   exit 0
@@ -107,34 +128,6 @@ if [ "$remote_sha" = "$(cat "$REJECTED_FILE" 2>/dev/null || true)" ]; then
   exit 0   # этот коммит уже откатывали; ждём следующий
 fi
 
-# Гейт на зелёный CI. Ставим только коммит, у которого все проверки GitHub
-# завершились успешно. Нет ответа, лимит запросов, проверки ещё идут — ждём
-# следующего тика. Раньше здесь сравнивались строки без пробела после
-# двоеточия, а GitHub отвечает с пробелом, поэтому гейт не срабатывал никогда.
-if [ "${CHECK_CI:-1}" = "1" ]; then
-  now=$(date +%s)
-  checked_sha="" checked_at=0
-  { read -r checked_sha checked_at < "$CI_CHECKED_FILE"; } 2>/dev/null || true
-  if [ "$checked_sha" = "$remote_sha" ] && [ $((now - ${checked_at:-0})) -lt "$CI_CHECK_EVERY" ]; then
-    exit 0   # asked about this commit a moment ago; CI takes a few minutes anyway
-  fi
-  mkdir -p "$STATE_DIR" && echo "$remote_sha $now" > "$CI_CHECKED_FILE"
-  ci_api="https://api.github.com/repos/nzulkaynarov/homesec/commits/$remote_sha/check-runs"
-  verdict=$(curl -s -m 10 -H "Accept: application/vnd.github+json" "$ci_api" 2>/dev/null \
-    | python3 -I "$CI_VERDICT" || echo wait)
-  case "$verdict" in
-    green) ;;
-    red)
-      if [ "$(cat "$STATE_DIR/ci_red_sha" 2>/dev/null || true)" != "$remote_sha" ]; then
-        echo "$(date -Is) homesec update: CI для $remote_sha упал, коммит не ставим" >&2
-        mkdir -p "$STATE_DIR" && echo "$remote_sha" > "$STATE_DIR/ci_red_sha"
-        notify "⚠️ HomeSec: новая версия не прошла проверки, на Pi осталась прежняя."
-      fi
-      exit 0 ;;
-    *) exit 0 ;;
-  esac
-fi
-
 echo "$(date -Is) homesec update: ${deployed_sha:-нет метки} -> $remote_sha"
 
 # Зависимости ставим ДО reset --hard: если pip упадёт, на диске остаётся
@@ -142,11 +135,11 @@ echo "$(date -Is) homesec update: ${deployed_sha:-нет метки} -> $remote_
 # под старым процессом).
 tmp_req=$(mktemp)
 trap 'rm -f "$tmp_req"' EXIT
-run git -C "$APP_DIR" show "origin/$BRANCH:backend/requirements.txt" > "$tmp_req"
+run git -C "$APP_DIR" show "$remote_sha:backend/requirements.txt" > "$tmp_req"
 chmod 0644 "$tmp_req"   # mktemp даёт 0600 root — пользователю деплоя не прочесть
 run "$APP_DIR/backend/.venv/bin/pip" install -q -r "$tmp_req"
 
-run git -C "$APP_DIR" reset --hard "origin/$BRANCH"
+run git -C "$APP_DIR" reset --hard "$remote_sha"
 sync_units              # второй раз: применяем юниты уже из нового коммита
 
 # Синхронизация переменных из GitHub (backend/conf.d/homesec.env) в локальный .env
@@ -187,9 +180,10 @@ if ! healthy; then
   exit 1
 fi
 
-# Проверенная версия скрипта и проверки CI становится той, что root запускает дальше.
+# Проверенная версия скрипта и выбора коммита становится той, что root запускает дальше.
 install -m 0755 -o root -g root "$APP_DIR/deploy/update.sh" "$SELF"
-install -D -m 0644 -o root -g root "$APP_DIR/deploy/ci_verdict.py" "$CI_VERDICT_TARGET"
+install -D -m 0755 -o root -g root "$APP_DIR/deploy/promoted_commit.sh" "$PICK_TARGET"
+rm -f /usr/local/lib/homesec/ci_verdict.py "$STATE_DIR/ci_checked" "$STATE_DIR/ci_red_sha"
 
 # Метка успеха — последней строкой. Всё, что выше, при сбое ретраится.
 mkdir -p "$STATE_DIR"
