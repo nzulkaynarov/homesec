@@ -6,6 +6,7 @@ The owner's copy also folds in technical failures; the other parent does not nee
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime
 
 from aiogram import Bot, F, Router
@@ -18,7 +19,7 @@ from ..models import BonusRequest
 from ..services import digest as digest_svc
 from ..services import family as family_svc
 from ..services import time_notices
-from . import alerts, charts_menu, reports, rich, texts
+from . import alerts, charts_menu, delivery, reports, rich, texts
 from .rich import esc
 
 log = logging.getLogger("homesec.bot.digest")
@@ -46,7 +47,7 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
 def _verdict(facts: digest_svc.Facts, owner: bool) -> str:
     if facts.waiting:
         return f"🔴 Нужно ваше решение: {len(facts.waiting)}"
-    to_look = len(facts.new_devices) + (len(facts.errors) if owner else 0)
+    to_look = len(facts.new_devices) + (len(facts.errors) + len(facts.unreached) if owner else 0)
     if to_look:
         return f"🟡 Есть что посмотреть: {to_look}"
     return "🟢 Всё спокойно"
@@ -92,6 +93,11 @@ def render(facts: digest_svc.Facts, owner: bool = False) -> str:
         rich.heading(f"📋 Сводка за {day.day} {MONTHS[day.month - 1]}"),
         f"<p><b>{esc(_verdict(facts, owner))}</b></p>",
     ]
+    if owner and facts.unreached:
+        parts.append(rich.paragraph(
+            f"✉️ Сообщения этого бота не доходят: {', '.join(facts.unreached)}. "
+            "Бот может писать только тому, кто сам открыл его в Telegram и нажал «Запустить»."
+        ))  # fmt: skip
     if facts.waiting:
         parts.append(rich.heading("🙏 Ждут ответа", 4))
         parts.append(rich.bullets(
@@ -160,23 +166,35 @@ def _owner_ids() -> set[int]:
 
 
 async def send(bot: Bot, chat_ids: set[int]) -> int:
-    """The evening summary to every chat; returns how many got it."""
+    """The evening summary to every chat; returns how many got it.
+
+    The owners come last: their copy names the parents this round could not reach."""
     facts = await asyncio.to_thread(facts_now)
     owners = await asyncio.to_thread(_owner_ids)
     markup = keyboard(facts)
     delivered = 0
-    for chat_id in chat_ids:
+    for chat_id in sorted(chat_ids, key=lambda chat: (chat in owners, chat)):
+        owner = chat_id in owners
+        if owner:
+            facts = replace(facts, unreached=await delivery.parents_without_chat())
         try:
-            if await rich.send(bot, chat_id, render(facts, chat_id in owners), markup):
+            if await rich.send(bot, chat_id, render(facts, owner), markup):
                 delivered += 1
-        except Exception:
-            log.exception("the summary did not reach chat %s", chat_id)
+            await delivery.mark(chat_id, True)
+        except Exception as e:
+            if not delivery.no_chat(e):
+                log.exception("the summary did not reach chat %s", chat_id)
+                continue
+            log.info("chat %s has not opened this bot: no summary for it", chat_id)
+            await delivery.mark(chat_id, False)
     return delivered
 
 
 async def cmd_digest(message: Message) -> None:
     facts = await asyncio.to_thread(facts_now)
     owner = message.chat.id in await asyncio.to_thread(_owner_ids)
+    if owner:
+        facts = replace(facts, unreached=await delivery.parents_without_chat())
     await rich.answer(message, render(facts, owner), keyboard(facts))
 
 
