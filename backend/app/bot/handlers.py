@@ -33,6 +33,7 @@ from . import (
     home_menu,
     notes_menu,
     onboarding,
+    panel_menu,
     pause_menu,
     reports,
     rules_menu,
@@ -120,6 +121,7 @@ notes_menu.register(router)
 triage.register(router)
 device_menu.register(router)
 pause_menu.register(router)
+panel_menu.register(router)
 rules_menu.register(router)
 shared_menu.register(router)
 alerts.register(router)

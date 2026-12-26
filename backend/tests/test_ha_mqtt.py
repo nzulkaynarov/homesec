@@ -7,7 +7,7 @@ import pytest
 
 from app.db import Base, engine, session
 from app.models import Device, HostSample, KVState, Pause, Person, Rule
-from app.services import ha_mqtt, hosts, house_rules, mikrotik, quota
+from app.services import ha_mqtt, hosts, house_rules, mikrotik, panel, quota
 
 NOW = datetime(2026, 12, 21, 18, 0)
 
@@ -275,3 +275,67 @@ def test_router_stats_find_the_internet_port_by_list_or_default_route(members):
     assert (stats["rx_bytes"], stats["rx_bps"], stats["connections"]) == (10, 8, 7)
     assert stats["version"] == "7.23.2" and stats["uptime_s"] == 3600
     assert api.calls == [("/interface/monitor-traffic", {"interface": "ether1", "once": True})]
+
+
+def test_a_panel_command_is_answered_at_once_with_the_next_one_time_value(db, kid):
+    panel.set_code(db, "4821")
+    before = ha_mqtt.panel_sensors(db, NOW)["panel_control"]
+    assert before["state"] == "ready" and before["attributes"]["pause_minutes"] == [15, 30, 60, 120]
+    nonce = before["attributes"]["nonce"]
+    command = panel.Command("c7", "pause", kid.id, 30)
+    payload = json.dumps({"id": "c7", "action": "pause", "person": kid.id, "minutes": 30,
+                          "nonce": nonce,
+                          "proof": panel.proof_of(panel.key_of("4821"), nonce, command)})
+    order: list[str] = []
+
+    class Ordered(Recorder):
+        def publish(self, topic: str, payload: str, retain: bool) -> None:
+            order.append(topic)
+            super().publish(topic, payload, retain)
+
+    client = Ordered()
+    assert ha_mqtt.answer_panel(db, client, payload.encode(), NOW)
+    assert client.sent["homesec/panel_reply/state"] == "c7"
+    reply = json.loads(client.sent["homesec/panel_reply/attributes"])
+    assert reply == {"id": "c7", "ok": True, "text": "⏸ Аня: без интернета до 18:30"}
+    assert order.index("homesec/panel_reply/attributes") < order.index("homesec/panel_reply/state")
+    assert json.loads(client.sent["homesec/panel_control/attributes"])["nonce"] != nonce
+    assert db.query(Pause).count() == 1
+
+
+def test_what_is_not_a_command_gets_no_answer(db):
+    client = Recorder()
+    assert not ha_mqtt.answer_panel(db, client, b"hello", NOW)
+    assert not ha_mqtt.answer_panel(db, client, b"x" * 5000, NOW)
+    assert client.sent == {}
+    assert ha_mqtt.panel_sensors(db, NOW)["panel_reply"]["state"] == "none"
+
+
+def test_the_bridge_listens_only_to_fresh_panel_commands(db, monkeypatch):
+    seen: list[bytes] = []
+    monkeypatch.setattr(ha_mqtt, "answer_panel", lambda s, c, payload: seen.append(payload))
+
+    class Message:
+        def __init__(self, topic: str, retain: bool) -> None:
+            self.topic, self.retain, self.payload = topic, retain, b"{}"
+
+    bridge = ha_mqtt.Bridge()
+    bridge._on_message(None, None, Message("homesec/other", False))
+    bridge._on_message(None, None, Message(ha_mqtt.PANEL_COMMANDS, True))
+    assert seen == []
+    bridge._on_message(None, None, Message(ha_mqtt.PANEL_COMMANDS, False))
+    assert seen == [b"{}"]
+
+    class Client:
+        def __init__(self) -> None:
+            self.subscribed: list[str] = []
+
+        def publish(self, *args, **kwargs) -> None:
+            pass
+
+        def subscribe(self, topic: str, qos: int) -> None:
+            self.subscribed.append(topic)
+
+    client = Client()
+    bridge._on_connect(client, None, None, 0, None)
+    assert client.subscribed == [ha_mqtt.PANEL_COMMANDS]

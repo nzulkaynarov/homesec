@@ -1,6 +1,8 @@
-"""A read-only picture of the home for Home Assistant, published over MQTT.
+"""The picture of the home for Home Assistant, published over MQTT.
 
-The Pi stays the only one that decides; Home Assistant only shows. Each child gets a sensor
+The Pi stays the only one that decides; Home Assistant shows, and passes on what a parent asks
+for on the wall panel: one topic is listened to, and services.panel acts on a message there only
+with a proof made from the parents' code. Each child gets a sensor
 «Интернет: <имя>» (on, bedtime, pause, limit used up); the network gets counts of devices
 online and unclaimed; the Luna server (PC), the Pi and the router get their health readings,
 the internet port its speed and traffic; and one
@@ -18,9 +20,10 @@ from typing import Any, Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .. import db as dbmod
 from ..config import settings
 from ..models import Device, Person, kv_get, kv_set
-from . import device_owners, hosts, house_rules, mikrotik, quota
+from . import device_owners, hosts, house_rules, mikrotik, panel, quota
 
 log = logging.getLogger("homesec.ha_mqtt")
 
@@ -28,6 +31,8 @@ DISCOVERY_PREFIX = "homeassistant"
 BASE = "homesec"
 AVAILABILITY = f"{BASE}/status"
 PUBLISHED_KEY = "ha_mqtt_published"
+PANEL_COMMANDS = f"{BASE}/panel/command"
+MAX_COMMAND_BYTES = 600
 DEVICE = {
     "identifiers": ["homesec"],
     "name": "HomeSec",
@@ -255,6 +260,23 @@ def read_router() -> dict[str, Any] | None:
         return None
 
 
+def panel_sensors(db: Session, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """Whether the wall panel may ask for the parents' code now, and the Pi's last answer to it."""
+    control = panel.status(db, now)
+    reply = panel.last_reply(db)
+    return {
+        "panel_control": {
+            "name": "Пульт: действия родителей", "icon": "mdi:shield-key-outline",
+            "state": control.pop("state"),
+            "attributes": {**control, "digits": panel.KEYPAD_DIGITS,
+                           "pause_minutes": list(panel.PAUSE_MINUTES),
+                           "give_minutes": list(panel.GIVE_MINUTES)}},
+        "panel_reply": {
+            "name": "Пульт: ответ HomeSec", "icon": "mdi:message-reply-text-outline",
+            "state": reply["id"] or "none", "attributes": reply},
+    }
+
+
 def snapshot(
     db: Session, now: datetime | None = None, router_stats: dict[str, Any] | None = None
 ) -> dict[str, dict[str, Any]]:
@@ -282,6 +304,7 @@ def snapshot(
     sensors["attention"] = attention(db, now)
     sensors.update(health(db, now))
     sensors.update(router(router_stats, now))
+    sensors.update(panel_sensors(db, now))
     return sensors
 
 
@@ -303,6 +326,13 @@ def _config(object_id: str, sensor: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def _send(client: Publisher, object_id: str, sensor: dict[str, Any]) -> None:
+    # Attributes first: whoever waits for the state to change then reads the facts that go with it.
+    attributes = json.dumps(sensor["attributes"], ensure_ascii=False)
+    client.publish(f"{BASE}/{object_id}/attributes", attributes, True)
+    client.publish(f"{BASE}/{object_id}/state", sensor["state"], True)
+
+
 def publish(
     db: Session, client: Publisher, now: datetime | None = None,
     router_stats: dict[str, Any] | None = None,
@@ -312,15 +342,28 @@ def publish(
     for object_id, sensor in sensors.items():
         topic = f"{DISCOVERY_PREFIX}/sensor/{BASE}/{object_id}/config"
         client.publish(topic, json.dumps(_config(object_id, sensor), ensure_ascii=False), True)
-        client.publish(f"{BASE}/{object_id}/state", sensor["state"], True)
-        attributes = json.dumps(sensor["attributes"], ensure_ascii=False)
-        client.publish(f"{BASE}/{object_id}/attributes", attributes, True)
+        _send(client, object_id, sensor)
     before = set(filter(None, kv_get(db, PUBLISHED_KEY).split(",")))
     for gone in sorted(before - set(sensors)):
         client.publish(f"{DISCOVERY_PREFIX}/sensor/{BASE}/{gone}/config", "", True)
     if before != set(sensors):
         kv_set(db, PUBLISHED_KEY, ",".join(sorted(sensors)))
     return len(sensors)
+
+
+def answer_panel(
+    db: Session, client: Publisher, payload: bytes, now: datetime | None = None
+) -> bool:
+    """Act on one message from the wall panel and publish the answer at once, with the next
+    one-time value. False when the message was not a command."""
+    if len(payload) > MAX_COMMAND_BYTES:
+        log.warning("panel command too long, ignored")
+        return False
+    if panel.handle(db, payload.decode("utf-8", "replace"), now) is None:
+        return False
+    for object_id, sensor in panel_sensors(db, now).items():
+        _send(client, object_id, sensor)
+    return True
 
 
 class Bridge:
@@ -336,11 +379,28 @@ class Bridge:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="homesec")
         client.username_pw_set(settings.mqtt_user, settings.mqtt_password)
         client.will_set(AVAILABILITY, "offline", qos=1, retain=True)
-        client.on_connect = lambda c, *_: c.publish(AVAILABILITY, "online", qos=1, retain=True)
+        client.on_connect = self._on_connect
+        client.on_message = self._on_message
         client.reconnect_delay_set(min_delay=5, max_delay=120)
         client.connect_async(settings.mqtt_host, settings.mqtt_port, keepalive=60)
         client.loop_start()
         return client
+
+    @staticmethod
+    def _on_connect(client: Any, *_: Any) -> None:
+        client.publish(AVAILABILITY, "online", qos=1, retain=True)
+        client.subscribe(PANEL_COMMANDS, qos=1)  # again after every reconnect
+
+    def _on_message(self, _client: Any, _userdata: Any, message: Any) -> None:
+        if message.topic != PANEL_COMMANDS or message.retain:
+            return  # a command is an act of now, never something the broker kept
+        session = dbmod.session()
+        try:
+            answer_panel(session, self, message.payload)
+        except Exception:
+            log.exception("panel command failed")
+        finally:
+            session.close()
 
     def publish(self, topic: str, payload: str, retain: bool) -> None:
         self._client.publish(topic, payload, qos=1, retain=retain)
