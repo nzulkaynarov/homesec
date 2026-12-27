@@ -4,7 +4,8 @@ The Pi stays the only one that decides; Home Assistant shows, and passes on what
 for on the wall panel: one topic is listened to, and services.panel acts on a message there only
 with a proof made from the parents' code. Each child gets a sensor
 «Интернет: <имя>» (on, bedtime, pause, limit used up); the network gets counts of devices
-online and unclaimed; the Luna server (PC), the Pi and the router get their health readings,
+online and unclaimed, and a list of who is on the home network with which devices; the Luna
+server (PC), the Pi and the router get their health readings,
 the internet port its speed and traffic; and one
 sensor lists what HomeSec has warned the owner about and not yet seen cleared, so the wall
 panel and the bot never disagree. Entities appear in Home Assistant by MQTT discovery and
@@ -33,6 +34,16 @@ AVAILABILITY = f"{BASE}/status"
 PUBLISHED_KEY = "ha_mqtt_published"
 PANEL_COMMANDS = f"{BASE}/panel/command"
 MAX_COMMAND_BYTES = 600
+# The family first on the panel's lists, then whoever else has a device at home.
+HOUSEHOLD_ROLES = ("adult", "kid")
+THINGS = "things"
+HOUSEHOLD_SECTIONS = (
+    ("shared", "Общие"),
+    (THINGS, "Умный дом и сеть"),
+    (device_owners.NO_OWNER, "Без владельца"),
+)
+# Attributes travel in one MQTT message and Home Assistant keeps them with the state.
+HOUSEHOLD_DEVICES = 80
 DEVICE = {
     "identifiers": ["homesec"],
     "name": "HomeSec",
@@ -206,6 +217,58 @@ def network(db: Session, now: datetime | None = None) -> dict[str, Any]:
         "attributes": {"known": len(devices), "by_kind": kinds}, "state_class": "measurement"}
 
 
+def _listed(device: Device, now: datetime) -> dict[str, Any]:
+    """One device as the wall panel lists it: its name and when it was last on the network.
+
+    The time is left out while the device is online, so the list changes only when a device
+    comes or goes, not every few minutes."""
+    online = device_owners.is_online(device, now)
+    seen = None if online or device.last_seen is None else device.last_seen
+    return {
+        "name": device.name or device.hostname or "Без имени",
+        "online": online,
+        "seen": seen.isoformat(timespec="minutes") if seen else None,
+    }
+
+
+def household(db: Session, now: datetime | None = None) -> dict[str, Any]:
+    """Who is on the home network by their own devices, and every device under whose it is.
+
+    A person counts as online with any personal device of theirs online: this says the device
+    is at home on the home network, not that the person is."""
+    now = now or datetime.now()
+    people = sorted(db.scalars(select(Person)),
+                    key=lambda p: (HOUSEHOLD_ROLES.index(p.role) if p.role in HOUSEHOLD_ROLES
+                                   else len(HOUSEHOLD_ROLES), p.name))
+    devices = sorted(db.scalars(select(Device)),
+                     key=lambda d: (not device_owners.is_online(d, now),
+                                    -(d.last_seen.timestamp() if d.last_seen else 0), d.name))
+    by_section: dict[str, list[Device]] = {}
+    for device in devices[:HOUSEHOLD_DEVICES]:
+        section = device_owners.section_of(device)
+        by_section.setdefault(THINGS if section in ("iot", "infra") else section, []).append(device)
+    groups: list[dict[str, Any]] = []
+    at_home = 0
+    for person in people:
+        own = by_section.get(f"p{person.id}", [])
+        if not own and person.role not in HOUSEHOLD_ROLES:
+            continue
+        listed = [_listed(d, now) for d in own]
+        online = sum(d["online"] for d in listed)
+        at_home += bool(online) and person.role in HOUSEHOLD_ROLES
+        groups.append({"key": f"p{person.id}", "title": person.name, "role": person.role,
+                       "online": online, "devices": listed})
+    for key, title in HOUSEHOLD_SECTIONS:
+        listed = [_listed(d, now) for d in by_section.get(key, [])]
+        if listed:
+            groups.append({"key": key, "title": title, "role": None,
+                           "online": sum(d["online"] for d in listed), "devices": listed})
+    return {
+        "name": "Кто в сети дома", "icon": "mdi:home-account", "state": str(at_home),
+        "attributes": {"groups": groups, "not_listed": max(len(devices) - HOUSEHOLD_DEVICES, 0)},
+        "state_class": "measurement"}
+
+
 def router(stats: dict[str, Any] | None, now: datetime | None = None) -> dict[str, dict[str, Any]]:
     """The router's load and the internet port's speed and traffic; unknown when unreachable."""
     now = now or datetime.now()
@@ -301,6 +364,7 @@ def snapshot(
         "state_class": "measurement",
     }
     sensors["devices_online"] = network(db, now)
+    sensors["household"] = household(db, now)
     sensors["attention"] = attention(db, now)
     sensors.update(health(db, now))
     sensors.update(router(router_stats, now))
