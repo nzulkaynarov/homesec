@@ -192,6 +192,50 @@ def test_devices_online_are_counted_by_what_homesec_sees(db, kid):
     assert sensor["attributes"] == {"known": 2, "by_kind": {"personal": 1, "shared": 1}}
 
 
+def test_the_household_lists_people_with_their_devices_and_the_rest_by_kind(db, kid):
+    mum = Person(name="Вера", role="adult")
+    guest = Person(name="Гость без устройств", role="guest")
+    db.add_all([mum, guest])
+    db.commit()
+    seen = NOW - timedelta(days=1, minutes=3)
+    rows = [
+        Device(name="Телефон Веры", mac="AA:BB:CC:DD:EE:21", person_id=mum.id, last_seen=NOW),
+        Device(name="Ноутбук Веры", mac="AA:BB:CC:DD:EE:22", person_id=mum.id, last_seen=seen),
+        Device(name="Телевизор", mac="AA:BB:CC:DD:EE:23", kind="shared", last_seen=NOW),
+        Device(name="Камера", mac="AA:BB:CC:DD:EE:24", kind="iot", last_seen=NOW),
+        Device(name="Роутер", mac="AA:BB:CC:DD:EE:25", kind="infra", last_seen=NOW),
+        Device(name="", hostname="", mac="AA:BB:CC:DD:EE:26"),
+    ]
+    db.add_all(rows)
+    db.commit()
+    sensor = ha_mqtt.household(db, NOW)
+    groups = sensor["attributes"]["groups"]
+    assert sensor["state"] == "1"
+    assert [g["title"] for g in groups] == [
+        "Вера", "Аня", "Общие", "Умный дом и сеть", "Без владельца"]
+    assert groups[0] == {"key": f"p{mum.id}", "title": "Вера", "role": "adult", "online": 1,
+                         "devices": [
+                             {"name": "Телефон Веры", "online": True, "seen": None},
+                             {"name": "Ноутбук Веры", "online": False,
+                              "seen": "2026-12-20T17:57"}]}
+    assert groups[1]["online"] == 0 and groups[1]["role"] == "kid"
+    assert groups[1]["devices"] == [{"name": "Телефон Ани", "online": False, "seen": None}]
+    assert [d["name"] for d in groups[3]["devices"]] == ["Камера", "Роутер"]
+    assert groups[4]["devices"] == [{"name": "Без имени", "online": False, "seen": None}]
+    assert "AA:BB" not in json.dumps(sensor, ensure_ascii=False)
+    assert "192.168" not in json.dumps(sensor, ensure_ascii=False)
+
+
+def test_the_household_list_does_not_change_while_nobody_comes_or_goes(db, kid):
+    db.query(Device).update({"last_seen": NOW})
+    db.commit()
+    first = ha_mqtt.household(db, NOW)
+    db.query(Device).update({"last_seen": NOW + timedelta(minutes=5)})
+    db.commit()
+    assert ha_mqtt.household(db, NOW + timedelta(minutes=5)) == first
+    assert first["state"] == "1" and "household" in ha_mqtt.snapshot(db, NOW)
+
+
 ROUTER = {
     "version": "7.23.2",
     "board": "hAP ac^2",
