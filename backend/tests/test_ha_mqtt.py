@@ -205,6 +205,8 @@ def test_the_household_lists_people_with_their_devices_and_the_rest_by_kind(db, 
         Device(name="Камера", mac="AA:BB:CC:DD:EE:24", kind="iot", last_seen=NOW),
         Device(name="Роутер", mac="AA:BB:CC:DD:EE:25", kind="infra", last_seen=NOW),
         Device(name="", hostname="", mac="AA:BB:CC:DD:EE:26"),
+        Device(name="AA:BB:CC:DD:EE:27", hostname="", mac="AA:BB:CC:DD:EE:27"),
+        Device(name="AA:BB:CC:DD:EE:28", hostname="Xiaomi-Box", mac="AA:BB:CC:DD:EE:28"),
     ]
     db.add_all(rows)
     db.commit()
@@ -212,7 +214,7 @@ def test_the_household_lists_people_with_their_devices_and_the_rest_by_kind(db, 
     groups = sensor["attributes"]["groups"]
     assert sensor["state"] == "1"
     assert [g["title"] for g in groups] == [
-        "Вера", "Аня", "Общие", "Умный дом и сеть", "Без владельца"]
+        "Вера", "Аня", "Общие", "Дом и сеть", "Без владельца"]
     assert groups[0] == {"key": f"p{mum.id}", "title": "Вера", "role": "adult", "online": 1,
                          "devices": [
                              {"name": "Телефон Веры", "online": True, "seen": None},
@@ -221,7 +223,8 @@ def test_the_household_lists_people_with_their_devices_and_the_rest_by_kind(db, 
     assert groups[1]["online"] == 0 and groups[1]["role"] == "kid"
     assert groups[1]["devices"] == [{"name": "Телефон Ани", "online": False, "seen": None}]
     assert [d["name"] for d in groups[3]["devices"]] == ["Камера", "Роутер"]
-    assert groups[4]["devices"] == [{"name": "Без имени", "online": False, "seen": None}]
+    unowned = sorted(d["name"] for d in groups[4]["devices"])
+    assert unowned == ["Xiaomi-Box", "Без имени", "Без имени"]
     assert "AA:BB" not in json.dumps(sensor, ensure_ascii=False)
     assert "192.168" not in json.dumps(sensor, ensure_ascii=False)
 

@@ -14,6 +14,7 @@ Off unless HS_MQTT_HOST is set."""
 
 import json
 import logging
+import re
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -39,11 +40,13 @@ HOUSEHOLD_ROLES = ("adult", "kid")
 THINGS = "things"
 HOUSEHOLD_SECTIONS = (
     ("shared", "Общие"),
-    (THINGS, "Умный дом и сеть"),
+    (THINGS, "Дом и сеть"),
     (device_owners.NO_OWNER, "Без владельца"),
 )
 # Attributes travel in one MQTT message and Home Assistant keeps them with the state.
 HOUSEHOLD_DEVICES = 80
+# A device nobody named is known by its hardware address; the family's wall does not show those.
+_ADDRESS = re.compile(r"^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$", re.IGNORECASE)
 DEVICE = {
     "identifiers": ["homesec"],
     "name": "HomeSec",
@@ -224,8 +227,9 @@ def _listed(device: Device, now: datetime) -> dict[str, Any]:
     comes or goes, not every few minutes."""
     online = device_owners.is_online(device, now)
     seen = None if online or device.last_seen is None else device.last_seen
+    names = (n.strip() for n in (device.name, device.hostname))
     return {
-        "name": device.name or device.hostname or "Без имени",
+        "name": next((n for n in names if n and not _ADDRESS.match(n)), "Без имени"),
         "online": online,
         "seen": seen.isoformat(timespec="minutes") if seen else None,
     }
