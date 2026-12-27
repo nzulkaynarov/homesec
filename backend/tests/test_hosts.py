@@ -187,6 +187,27 @@ def test_claude_itself_stopped_is_told_at_once_with_what_to_do(db):
     assert "claude-session" in told[0]
 
 
+def test_a_service_at_its_own_limit_is_named_and_the_pc_is_not_blamed(db):
+    _pc(db, 1, oom_kills=0)
+    _apply(db, NOW - timedelta(minutes=1))
+    kill = _kill("python 1.1 GB", session=None, unit="karkas-desk-dev", limit_gb=2.0)
+    _pc(db, 0, oom_kills=1, oom_events=[kill])
+    told = _apply(db)
+    assert len(told) == 1
+    assert "Служба karkas-desk-dev (лимит 2,0 ГБ) на ПК упёрлась в свой лимит" in told[0]
+    assert "1 процесс" in told[0] and "python 1.1 GB" in told[0]
+    assert "Памяти у ПК хватает" in told[0] and "На ПК кончилась память" not in told[0]
+
+
+def test_the_monitors_kill_details_survive_the_api(db):
+    client = TestClient(app)
+    kill = {"at": "2026-12-27T22:44:07", "process": "python 1.1 GB", "unit": "karkas-desk-dev"}
+    body = {"boot": {"id": "x"}, "oom_kills": 1, "oom_events": [kill]}
+    assert client.post("/api/luna/v1/host", json=body, headers=AUTH).status_code == 200
+    _, data = hosts.latest(db, hosts.PC)
+    assert data["oom_events"] == [{**kill, "claude": False, "whole_pc": False}]
+
+
 def test_the_whole_pc_out_of_memory_is_told_at_once(db):
     _pc(db, 1, oom_kills=0)
     _apply(db, NOW - timedelta(minutes=1))
