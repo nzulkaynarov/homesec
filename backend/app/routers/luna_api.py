@@ -90,6 +90,18 @@ class HostBoot(BaseModel):
     previous_last: datetime | None = None
 
 
+class HostOomKill(BaseModel):
+    """One process the kernel stopped for lack of memory, as the PC's monitor read it."""
+
+    at: str | None = Field(default=None, max_length=40)
+    process: str | None = Field(default=None, max_length=80)
+    session: str | None = Field(default=None, max_length=80)
+    claude: bool = False
+    whole_pc: bool = False
+    unit: str | None = Field(default=None, max_length=120)  # the service whose own limit ran out
+    limit_gb: float | None = None
+
+
 class HostReport(BaseModel):
     """A minute of the PC's health from its monitor. Unknown fields are ignored, so the PC
     can report more before the Pi learns to read it."""
@@ -113,6 +125,7 @@ class HostReport(BaseModel):
     kernel_error_last: str | None = Field(default=None, max_length=200)
     oom_kills: int | None = None
     oom_last: str | None = Field(default=None, max_length=80)
+    oom_events: list[HostOomKill] = Field(default_factory=list, max_length=20)
     tailscale_days: float | None = None
 
 

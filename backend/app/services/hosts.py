@@ -449,6 +449,18 @@ def _where(events: list[dict[str, Any]]) -> str:
     return "сессиях " + ", ".join(names[:-1]) + f" и {names[-1]}"
 
 
+def _units(events: list[dict[str, Any]]) -> str:
+    """«Служба karkas-desk-dev … (2 ГБ)»: the services whose own limit ran out."""
+    limits = {str(e["unit"]): e.get("limit_gb") for e in events}
+    names = [
+        name + (f" (лимит {comma(float(limit))} ГБ)" if isinstance(limit, int | float) else "")
+        for name, limit in limits.items()
+    ]
+    if len(names) == 1:
+        return f"Служба {names[0]} на ПК упёрлась в свой лимит памяти"
+    return "Службы " + ", ".join(names[:-1]) + f" и {names[-1]} на ПК упёрлись в свои лимиты памяти"
+
+
 def _oom_text(events: list[dict[str, Any]], new: int) -> tuple[str, bool]:
     """The note about new kills and whether it is urgent (Claude itself or the whole PC)."""
     whole = [e for e in events if e.get("whole_pc")]
@@ -467,6 +479,15 @@ def _oom_text(events: list[dict[str, Any]], new: int) -> tuple[str, bool]:
             True,
         )
     stopped = _count(max(new, len(events)), "процесс", "процесса", "процессов")
+    limited = [e for e in events if e.get("unit") and not e.get("session")]
+    if len(limited) == len(events):
+        return (
+            f"🧠 {_units(limited)}: система остановила внутри {stopped} "
+            f"(последний: {events[-1].get('process', 'процесс')}). Памяти у ПК хватает, остальное "
+            "не задето.\nЕсли повторяется, этой службе нужен лимит больше или работа экономнее; "
+            "решает сессия её проекта.",
+            False,
+        )
     return (
         f"🧠 В {_where(events)} не хватило памяти на всё сразу: система остановила {stopped} "
         f"(последний: {events[-1].get('process', 'процесс')}). Обычно это тесты и сборки; Claude "
