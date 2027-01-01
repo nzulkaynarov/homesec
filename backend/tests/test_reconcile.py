@@ -99,12 +99,12 @@ def _router_up(monkeypatch, *, queues_error=None, desired_error=None):
     """A reachable router whose stages can be made to fail one by one."""
     monkeypatch.setattr(enforcement, "get_self_ips", lambda: {"192.168.88.2"})
     monkeypatch.setattr(enforcement.mikrotik, "api_session", _FakeSession)
-    for name in ("get_answering_macs", "get_live_arp", "get_online_ips"):
+    for name in ("get_answering_macs", "get_live_arp", "get_online_ips", "get_bound_leases"):
         monkeypatch.setattr(enforcement.mikrotik, name, lambda api: {})
     monkeypatch.setattr(enforcement.mikrotik, "prune_pinned_leases", lambda api, macs: [])
     monkeypatch.setattr(enforcement.mikrotik, "address_list_sync", lambda api, name, ips: ([], []))
     monkeypatch.setattr(enforcement, "discover_devices", lambda db, api, macs: [])
-    monkeypatch.setattr(enforcement, "follow_arp", lambda db, devices, arp: devices)
+    monkeypatch.setattr(enforcement, "follow_arp", lambda db, devices, arp, leased: devices)
     monkeypatch.setattr(enforcement, "mark_seen", lambda db, devices, online: None)
 
     def desired(db, devices, now=None, self_ips=None):

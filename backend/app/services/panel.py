@@ -183,7 +183,7 @@ def _run(db: Session, command: Command, now: datetime) -> str:
     everyone = command.person == 0
     target = ALL_KIDS if everyone else Target("person", _kid(db, command.person).id)
     if command.action == "resume":
-        return pauses.resume(db, target)
+        return pauses.resume(db, target, now)
     if command.action == "pause":
         if command.minutes == MORNING:
             until = pauses.morning(db, target, now)

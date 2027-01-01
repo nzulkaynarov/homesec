@@ -276,17 +276,34 @@ def known_macs(db: Session) -> dict[str, Device]:
     return known
 
 
-def follow_arp(db: Session, devices: list[Device], live: list[tuple[str, str]]) -> list[Device]:
+def follow_arp(
+    db: Session,
+    devices: list[Device],
+    live: list[tuple[str, str]],
+    leased: dict[str, str] | None = None,
+) -> list[Device]:
     """Catch devices with a hand-set address, which DHCP never reports.
 
     A known device that answers on another address gets that address, so its
-    rules follow it; an unknown one becomes a new device like any other."""
+    rules follow it; an unknown one becomes a new device like any other.
+
+    A Wi-Fi repeater answers the router in its own name for every device behind
+    it. `leased` ({ip: MAC} of held DHCP leases) tells those apart: an address
+    DHCP gave to someone else stays theirs, and a repeater that holds a lease
+    of its own stays on it. Only infrastructure is trusted this way, so a phone
+    that takes another device's address by hand is still followed."""
     known = known_macs(db)
+    leased = leased or {}
+    holders = set(leased.values())
     by_mac: dict[str, set[str]] = {}
     for ip, mac in live:
         by_mac.setdefault(mac, set()).add(ip)
     for mac, ips in sorted(by_mac.items()):
         dev = known.get(mac)
+        if dev is not None and dev.kind == "infra":
+            ips = {ip for ip in ips if leased.get(ip, mac) == mac}
+            if not ips or mac in holders:
+                continue
         if dev is not None:
             if dev.ip in ips:
                 continue
@@ -553,7 +570,9 @@ def reconcile(db: Session) -> dict:
         try:
             with mikrotik.api_session() as api:
                 devices = discover_devices(db, api, mikrotik.get_answering_macs(api))
-                devices = follow_arp(db, devices, mikrotik.get_live_arp(api))
+                devices = follow_arp(
+                    db, devices, mikrotik.get_live_arp(api), mikrotik.get_bound_leases(api)
+                )
                 if devices:  # never prune against an empty or unreadable database
                     for mac in mikrotik.prune_pinned_leases(api, set(known_macs(db))):
                         log_event(db, "lease_pruned", f"Снят закреплённый адрес удалённого {mac}")

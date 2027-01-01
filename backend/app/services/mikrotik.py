@@ -196,6 +196,15 @@ def get_live_arp(api, interface: str = "bridge") -> list[tuple[str, str]]:
     ]
 
 
+def get_bound_leases(api) -> dict[str, str]:
+    """{ip: MAC} for addresses DHCP has handed out and the device still holds."""
+    return {
+        lease["ip"]: lease["mac"].upper()
+        for lease in get_leases(api)
+        if lease["ip"] and lease["mac"] and lease["status"] == "bound"
+    }
+
+
 def prune_pinned_leases(api, keep_macs: set[str]) -> list[str]:
     """Remove leases HomeSec pinned for devices that are gone; returns the MACs.
 
