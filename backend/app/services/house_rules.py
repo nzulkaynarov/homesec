@@ -237,10 +237,10 @@ def split_group_pause(db: Session, now: datetime | None = None) -> None:
     db.commit()
 
 
-def resume_kids(db: Session) -> int:
+def resume_kids(db: Session, now: datetime | None = None) -> int:
     """Lift every pause that keeps children offline: group, person and device ones. A window a
     parent opened through them closes too, so the children's limits hold again."""
-    now = datetime.now()
+    now = now or datetime.now()
     rows: dict[int, Pause] = {p.id: p for p in group_pauses(db, now)}
     kids = _kids(db)
     for kid in kids:

@@ -240,12 +240,12 @@ def own_pauses(db: Session, target: Target) -> list[Pause]:
     return list(db.scalars(query))
 
 
-def resume(db: Session, target: Target) -> str:
+def resume(db: Session, target: Target, now: datetime | None = None) -> str:
     """Lift the pauses set on the target itself; a bedtime or a limit keeps working. A window a
     parent opened through the pause closes once nothing pauses the person, so their limits hold
     again."""
     if target.kind == "kids":
-        removed = house_rules.resume_kids(db)
+        removed = house_rules.resume_kids(db, now)
         kv_set(db, "reconcile_asap", "1")
         return KIDS_RESUMED if removed else "У детей паузы не было"
     name = label(db, target)
