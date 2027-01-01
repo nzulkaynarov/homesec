@@ -378,6 +378,64 @@ def test_hand_set_address_moves_a_known_device(db):
     assert any(e.kind == "ip_manual" for e in db.query(EventLog))
 
 
+def _known(db, mac, ip, name, kind="personal"):
+    dev = Device(mac=mac, ip=ip, name=name, kind=kind)
+    db.add(dev)
+    db.commit()
+    db.add(DeviceMac(device_id=dev.id, mac=mac))
+    db.commit()
+    return dev
+
+
+REPEATER = "0A:00:00:00:00:01"
+TABLET = "0A:00:00:00:00:02"
+
+
+def test_repeater_does_not_take_the_address_of_a_device_behind_it(db):
+    """Seen live on 2027-01-02: the tablet lost its address, and its rules, every minute."""
+    repeater = _known(db, REPEATER, "", "Repeater", kind="infra")
+    tablet = _known(db, TABLET, "192.168.88.82", "Tablet")
+    enforcement.follow_arp(
+        db, [repeater, tablet], [("192.168.88.82", REPEATER)], {"192.168.88.82": TABLET}
+    )
+    assert (tablet.ip, repeater.ip) == ("192.168.88.82", "")
+    assert db.query(EventLog).count() == 0
+
+
+def test_repeater_with_its_own_lease_stays_on_it(db):
+    repeater = _known(db, REPEATER, "192.168.88.78", "Repeater", kind="infra")
+    enforcement.follow_arp(
+        db, [repeater], [("192.168.88.200", REPEATER)], {"192.168.88.78": REPEATER}
+    )
+    assert repeater.ip == "192.168.88.78"
+    assert db.query(EventLog).count() == 0
+
+
+def test_infrastructure_with_a_hand_set_address_is_still_followed(db):
+    server = _known(db, REPEATER, "192.168.88.10", "Server", kind="infra")
+    enforcement.follow_arp(db, [server], [("192.168.88.11", REPEATER)], {})
+    assert server.ip == "192.168.88.11"
+
+
+def test_phone_taking_a_leased_address_by_hand_is_still_followed(db):
+    """Only infrastructure is trusted as a repeater: a phone could fake one."""
+    phone = _known(db, TABLET, "192.168.88.82", "Tablet")
+    parent = _known(db, "0A:00:00:00:00:03", "192.168.88.243", "Parent")
+    enforcement.follow_arp(
+        db, [phone, parent], [("192.168.88.243", TABLET)], {"192.168.88.243": parent.mac}
+    )
+    assert (phone.ip, parent.ip) == ("192.168.88.243", "")
+
+
+def test_bound_leases_map_addresses_to_their_holders(monkeypatch):
+    leases = [
+        {"ip": "192.168.88.82", "mac": "0a:00:00:00:00:02", "status": "bound"},
+        {"ip": "192.168.88.240", "mac": "0A:00:00:00:00:04", "status": "waiting"},
+    ]
+    monkeypatch.setattr(enforcement.mikrotik, "get_leases", lambda api: leases)
+    assert enforcement.mikrotik.get_bound_leases(None) == {"192.168.88.82": TABLET}
+
+
 def test_unknown_device_with_hand_set_address_becomes_visible(db):
     devices = enforcement.follow_arp(db, [], [("192.168.88.121", "B4:4C:3B:00:00:01")])
     assert [(d.mac, d.ip) for d in devices] == [("B4:4C:3B:00:00:01", "192.168.88.121")]
