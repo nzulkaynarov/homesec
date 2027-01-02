@@ -21,6 +21,7 @@ EVENT_KIND_LABELS = {
     "quota_warn": "Квота 80%",
     "block": "Блокировка",
     "ip_conflict": "Смена IP",
+    "stray_address": "Адрес вручную",
     "error": "Ошибка",
 }
 templates.env.globals["EVENT_KIND_LABELS"] = EVENT_KIND_LABELS

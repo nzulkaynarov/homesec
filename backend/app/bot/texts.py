@@ -122,6 +122,18 @@ def format_maybe_same(dev: dict) -> str:
     )
 
 
+def format_stray_address(dev: dict) -> str:
+    """A device behind a Wi-Fi repeater took an address by hand; `dev` is the repeater."""
+    repeater = plain.device_name(dev.get("name") or "", dev.get("hostname") or "")
+    return (
+        f"🚫 За «{repeater}» появилось устройство с адресом {dev.get('address')}, заданным "
+        "вручную. Чьё оно, по такому адресу не узнать, поэтому интернет для этого адреса "
+        "выключен.\n\n"
+        "Чтобы устройство снова работало, включите на нём автоматическое получение адреса "
+        "в настройках Wi-Fi."
+    )
+
+
 def progress_bar(used: int, limit: int, length: int = 8) -> str:
     if limit <= 0:
         return "[────────]"
