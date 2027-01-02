@@ -16,10 +16,11 @@ from ..services.quota import QUOTA_CATEGORY_LABELS
 
 CURSOR_KEY = "bot_last_event_id"
 NOTIFY_KINDS = ("device_new", "register_request", "device_maybe_same",
-                "quota_block", "quota_warn", "bonus_request")
+                "quota_block", "quota_warn", "bonus_request", "stray_address")
 
 _MAC_RE = re.compile(r"([0-9A-F]{2}(?::[0-9A-F]{2}){5})", re.IGNORECASE)
 _REQ_RE = re.compile(r"req#(\d+)")
+_IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 # A quota warning starts with our own words and the limit's label; the device name comes later.
 _WARN_RE = re.compile(r"^Квота «([^»]+)»")
 _CATEGORY_BY_LABEL = {label: category for category, label in QUOTA_CATEGORY_LABELS.items()}
@@ -34,6 +35,7 @@ class Notification:
     request_id: int | None = None  # для bonus_request: id заявки на бонус
     event_id: int = 0  # the journal row, so the cursor moves only past what was delivered
     category: str | None = None  # for quota_warn and quota_block: which limit it is about
+    address: str | None = None  # for stray_address: the hand-set address that was blocked
 
 
 def _category(event: EventLog) -> str | None:
@@ -102,9 +104,16 @@ def collect_notifications(
             extra = db.scalar(select(Device).where(Device.mac == macs[1]))
             if extra is None:
                 continue  # оригинал уже объединили/удалили
+        address = None
+        if e.kind == "stray_address":
+            # Our own text ends with the address; the repeater's name comes before it.
+            found_ips = _IP_RE.findall(e.message)
+            if not found_ips:
+                continue
+            address = found_ips[-1]
         out.append(Notification(kind=e.kind, device=dev, message=e.message,
                                 extra_device=extra, request_id=req_id, event_id=e.id,
-                                category=_category(e)))
+                                category=_category(e), address=address))
     if advance and max_id > last:
         kv_set(db, CURSOR_KEY, str(max_id))
     return out

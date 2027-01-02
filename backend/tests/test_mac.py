@@ -1,6 +1,8 @@
 """Анти-MAC-рандомизация: детект случайного MAC, матчинг lease по всем MAC
 устройства, подозрение на двойника по hostname, объединение, миграция."""
 
+from datetime import datetime, timedelta
+
 import pytest
 from sqlalchemy import create_engine, text
 
@@ -425,6 +427,68 @@ def test_phone_taking_a_leased_address_by_hand_is_still_followed(db):
         db, [phone, parent], [("192.168.88.243", TABLET)], {"192.168.88.243": parent.mac}
     )
     assert (phone.ip, parent.ip) == ("192.168.88.243", "")
+
+
+STRAY = "192.168.88.200"
+NOON = datetime(2027, 1, 2, 12, 0)
+
+
+def _repeater_with_tablet(db):
+    _known(db, REPEATER, "192.168.88.78", "Repeater", kind="infra")
+    _known(db, TABLET, "192.168.88.82", "Tablet")
+    return {"192.168.88.78": REPEATER, "192.168.88.82": TABLET}
+
+
+def test_hand_set_address_behind_a_repeater_is_held_and_reported_once(db):
+    """Behind a repeater a device shows no address of its own, so nothing says whose it is."""
+    leased = _repeater_with_tablet(db)
+    live = [(STRAY, REPEATER), ("192.168.88.82", REPEATER), ("192.168.88.78", REPEATER)]
+    held, fresh = enforcement.stray_addresses(db, live, leased, NOON)
+    assert held == {STRAY}
+    assert {ip: dev.name for ip, dev in fresh.items()} == {STRAY: "Repeater"}
+    held, fresh = enforcement.stray_addresses(db, live, leased, NOON + timedelta(minutes=1))
+    assert held == {STRAY} and fresh == {}
+
+
+def test_stray_address_stays_held_while_its_device_sleeps(db):
+    leased = _repeater_with_tablet(db)
+    enforcement.stray_addresses(db, [(STRAY, REPEATER)], leased, NOON)
+    held, fresh = enforcement.stray_addresses(db, [], leased, NOON + timedelta(hours=23))
+    assert held == {STRAY} and fresh == {}
+    held, _fresh = enforcement.stray_addresses(db, [], leased, NOON + timedelta(hours=25))
+    assert held == set()
+
+
+def test_stray_address_is_let_go_once_dhcp_hands_it_out(db):
+    leased = _repeater_with_tablet(db)
+    enforcement.stray_addresses(db, [(STRAY, REPEATER)], leased, NOON)
+    leased[STRAY] = "0A:00:00:00:00:03"
+    held, _fresh = enforcement.stray_addresses(db, [(STRAY, REPEATER)], leased, NOON)
+    assert held == set()
+
+
+def test_unreadable_stray_note_does_not_stop_the_check(db):
+    leased = _repeater_with_tablet(db)
+    enforcement.kv_set(db, enforcement.STRAY_KEY, '{"192.168.88.201": "yesterday"}')
+    held, fresh = enforcement.stray_addresses(db, [(STRAY, REPEATER)], leased, NOON)
+    assert held == {STRAY} and set(fresh) == {STRAY}
+
+
+def test_known_device_keeping_its_address_by_hand_is_not_a_stray(db):
+    """Its lists go by that address already, so its rules still hold."""
+    leased = _repeater_with_tablet(db)
+    del leased["192.168.88.82"]
+    held, fresh = enforcement.stray_addresses(db, [("192.168.88.82", REPEATER)], leased, NOON)
+    assert held == set() and fresh == {}
+
+
+def test_only_a_repeater_with_its_own_lease_marks_strays(db):
+    """A phone could claim many addresses; a server with a hand-set one is followed instead."""
+    _known(db, REPEATER, "192.168.88.10", "Server", kind="infra")
+    _known(db, TABLET, "192.168.88.82", "Tablet")
+    live = [(STRAY, REPEATER), ("192.168.88.201", TABLET)]
+    held, fresh = enforcement.stray_addresses(db, live, {"192.168.88.82": TABLET}, NOON)
+    assert held == set() and fresh == {}
 
 
 def test_bound_leases_map_addresses_to_their_holders(monkeypatch):

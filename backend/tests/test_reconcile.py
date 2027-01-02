@@ -245,3 +245,36 @@ def test_adguard_is_synced_while_the_lock_is_held(db, monkeypatch):
 
     assert enforcement.reconcile(db)["ok"] is True
     assert seen == [True] and held == []
+
+
+def test_stray_address_behind_a_repeater_is_blocked_and_told_once(db, monkeypatch):
+    _router_up(monkeypatch)
+    repeater = Device(mac="0A:00:00:00:00:01", ip="192.168.88.78", name="Repeater", kind="infra")
+    db.add(repeater)
+    db.commit()
+    stray = "192.168.88.200"
+    monkeypatch.setattr(
+        enforcement.mikrotik, "get_live_arp", lambda api: [(stray, repeater.mac)]
+    )
+    monkeypatch.setattr(
+        enforcement.mikrotik, "get_bound_leases", lambda api: {repeater.ip: repeater.mac}
+    )
+    synced: dict[str, set[str]] = {}
+
+    def sync(api, name, ips):
+        added = set(ips) - synced.get(name, set())
+        synced[name] = set(ips)
+        return added, set()
+
+    monkeypatch.setattr(enforcement.mikrotik, "address_list_sync", sync)
+    monkeypatch.setattr(enforcement.mikrotik, "kill_connections", lambda api, ip: None)
+
+    enforcement.reconcile(db)
+    enforcement.reconcile(db)
+
+    assert synced["hs-blocked"] == {stray}
+    assert synced["hs-managed"] == {stray}  # or fast-tracked traffic would pass the block
+    kinds = [e.kind for e in db.query(EventLog).order_by(EventLog.id)]
+    assert kinds == ["stray_address"]
+    message = db.query(EventLog).one().message
+    assert stray in message and repeater.mac in message

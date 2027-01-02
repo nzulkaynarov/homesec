@@ -137,6 +137,7 @@ def _collect_notifications() -> tuple[int, list[PendingNotice]]:
                  "mac": n.device.mac, "random_mac": n.device.mac_is_random,
                  "person_id": n.device.person_id,
                  "twin_name": plain.device_name(twin.name, twin.hostname) if twin else None,
+                 "address": n.address,
                  "request_name": request[0] if request else "",
                  "request_comment": request[1] if request else ""},
                 n.message,
@@ -172,6 +173,9 @@ async def notify_loop(bot: Bot, chat_ids: set[int]) -> None:
                     kb = alerts.request_keyboard(request_id, parent)
                 elif kind in ("quota_block", "quota_warn", "bonus_request"):
                     continue  # the request is gone: nothing to tell or answer
+                elif kind == "stray_address":
+                    text = texts.format_stray_address(dev)
+                    kb = None
                 else:
                     text = texts.format_new_device(dev, await _vendor(dev))
                     kb = alerts.new_device_keyboard(dev["id"], people)

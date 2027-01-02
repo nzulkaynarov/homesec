@@ -5,6 +5,7 @@
 Идемпотентно: применяются только отличия."""
 
 import fcntl
+import json
 import logging
 import os
 import socket
@@ -337,6 +338,61 @@ def follow_arp(
     return devices
 
 
+STRAY_KEY = "stray_addresses"
+STRAY_HOLD = timedelta(hours=24)
+
+
+def stray_addresses(
+    db: Session,
+    live: list[tuple[str, str]],
+    leased: dict[str, str],
+    now: datetime | None = None,
+) -> tuple[set[str], dict[str, Device]]:
+    """Hand-set addresses behind a Wi-Fi repeater: (all of them held, {new one: its repeater}).
+
+    The repeater answers the router for every device behind it, so a device that
+    sets its address by hand there shows no hardware address of its own and
+    follow_arp cannot tell whose it is. Such an address has no DHCP lease and is
+    no known device's address; it is held blocked until DHCP hands it out, a
+    device is recorded on it, or nothing has answered on it for a day. The hold
+    outlives the router's short memory of the address, or a sleeping device
+    would get a free minute at every wake-up."""
+    now = now or datetime.now()
+    known = known_macs(db)
+    holders = set(leased.values())
+    taken = {dev.ip for dev in known.values() if dev.ip}
+    raw = kv_get(db, STRAY_KEY, "")
+    held: dict[str, datetime] = {}
+    try:
+        for ip, seen in json.loads(raw or "{}").items():
+            held[ip] = datetime.fromisoformat(seen)
+    except (ValueError, TypeError, AttributeError):
+        held = {}  # an unreadable note must not stop the whole reconcile
+    fresh: dict[str, Device] = {}
+    for ip, mac in live:
+        dev = known.get(mac)
+        if dev is None or dev.kind != "infra" or mac not in holders:
+            continue
+        if ip in leased or ip in taken:
+            continue
+        if ip not in held:
+            fresh[ip] = dev
+            held[ip] = now
+        elif now - held[ip] >= SEEN_STEP:  # coarse, to spare the SD card
+            held[ip] = now
+    held = {
+        ip: seen
+        for ip, seen in held.items()
+        if ip not in leased and ip not in taken and now - seen < STRAY_HOLD
+    }
+    note = json.dumps(
+        {ip: seen.isoformat(timespec="seconds") for ip, seen in held.items()}, sort_keys=True
+    )
+    if note != (raw or "{}"):
+        kv_set(db, STRAY_KEY, note)
+    return set(held), fresh
+
+
 def discover_devices(db: Session, api, answering: set[str] | None = None) -> list[Device]:
     """Синхронизирует DHCP-lease'ы с базой: новые MAC → новые устройства.
     Матчит по ВСЕМ MAC устройства (device_macs) — телефон с рандомизацией,
@@ -545,6 +601,7 @@ def reconcile(db: Session) -> dict:
     сводку; ошибки интеграций пишет в журнал, но не роняет планировщик."""
     summary: dict = {"ok": True, "errors": [], "newly_blocked": []}
     quota_blocked: dict[str, Device] = {}
+    strays: set[str] = set()  # hand-set addresses behind a repeater, blocked as nobody's
     names: dict[str, str] = {}  # ip -> device name, so a block event says whose internet went off
 
     # Fail-closed: если не знаем собственный IP, снимается единственная защита
@@ -570,9 +627,18 @@ def reconcile(db: Session) -> dict:
         try:
             with mikrotik.api_session() as api:
                 devices = discover_devices(db, api, mikrotik.get_answering_macs(api))
-                devices = follow_arp(
-                    db, devices, mikrotik.get_live_arp(api), mikrotik.get_bound_leases(api)
-                )
+                live = mikrotik.get_live_arp(api)
+                leased = mikrotik.get_bound_leases(api)
+                devices = follow_arp(db, devices, live, leased)
+                strays, new_strays = stray_addresses(db, live, leased)
+                for ip, repeater in sorted(new_strays.items()):
+                    # The repeater's address in the text is how the bot finds whom it is about.
+                    log_event(
+                        db,
+                        "stray_address",
+                        f"За «{repeater.name}» ({repeater.mac}) отвечает адрес {ip}, заданный "
+                        "вручную: интернет для него выключен.",
+                    )
                 if devices:  # never prune against an empty or unreadable database
                     for mac in mikrotik.prune_pinned_leases(api, set(known_macs(db))):
                         log_event(db, "lease_pruned", f"Снят закреплённый адрес удалённого {mac}")
@@ -580,6 +646,8 @@ def reconcile(db: Session) -> dict:
                 names = {dev.ip: dev.name for dev in devices if dev.ip}
                 desired = _desired_state(db, devices, datetime.now(), self_ips)
                 quota_blocked = desired["quota_blocked"]
+                for list_name in ("hs-blocked", "hs-managed"):  # managed: not fast-tracked
+                    desired["lists"].setdefault(list_name, set()).update(strays - self_ips)
                 for list_name, ips in desired["lists"].items():
                     added, _removed = mikrotik.address_list_sync(api, list_name, ips)
                     if list_name == "hs-blocked":
@@ -618,7 +686,7 @@ def reconcile(db: Session) -> dict:
             log_event(db, "quota_block",
                       f"Квота на интернет исчерпана: {dev.name} ({dev.mac}, {ip}) — "
                       "доступ выключен до полуночи.")
-        else:
+        elif ip not in strays:  # a stray address has its own event, written when it was found
             who = f"«{names[ip]}» ({ip})" if ip in names else ip
             log_event(db, "block", f"Заблокирован доступ: {who}")
     return summary

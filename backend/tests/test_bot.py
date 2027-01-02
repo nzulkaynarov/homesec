@@ -144,6 +144,28 @@ def test_notification_cursor(db):
     assert collect_notifications(db) == []  # повторно не отдаёт
 
 
+def test_stray_address_notification_names_the_repeater_and_the_address(db):
+    from app.bot import texts
+
+    repeater = Device(mac="0A:00:00:00:00:01", ip="192.168.88.78", name="Усилитель", kind="infra")
+    db.add(repeater)
+    db.commit()
+    assert collect_notifications(db) == []  # инициализация курсора
+    log_event(
+        db,
+        "stray_address",
+        f"За «{repeater.name}» ({repeater.mac}) отвечает адрес 192.168.88.200, заданный "
+        "вручную: интернет для него выключен.",
+    )
+    (found,) = collect_notifications(db)
+    assert (found.kind, found.device.id, found.address) == (
+        "stray_address", repeater.id, "192.168.88.200",
+    )
+    text = texts.format_stray_address({"name": repeater.name, "address": found.address})
+    assert "«Усилитель»" in text and "192.168.88.200" in text
+    assert repeater.mac not in text  # parents read names, not hardware addresses
+
+
 def test_quota_block_notification_with_bonus_button(db):
     """A quota block reaches the bot, and its buttons give time to the device's owner by the
     same rule as every other "give time" button; an ownerless device gets none."""
